@@ -88,7 +88,7 @@ ssh_extra_opts: []                # e.g. ["-o", "ProxyJump=bastion.example"]
 rounds: 5                         # test IPs per SERVER in one run (allocate -> test -> release)
 total_ips: 0                      # test IPs IN TOTAL, shared by all servers (0 = use rounds per server)
 checks_per_ip: 2                  # check-host cycles per test IP
-round_spacing_sec: 60             # pause between rounds
+round_spacing_sec: 0              # pause between rounds
 baseline_check: false             # off: the management IP is known good and is not judged
 parallel: true                    # several management IPs: test all servers at the same time
                                   # (false = one server after another)
@@ -126,16 +126,20 @@ iran_control_target: "1.1.1.1:443"
 protect_mgmt_route: true          # pin the management IP's replies to its own NIC
 mgmt_watchdog_sec: 90             # VM auto-reverts the pin if a fresh SSH can't confirm it
 max_public_ips_per_server: 4      # ArvanCloud per-server cap
-# panel mode: after adding an IP, wait until it answers before testing it. Each try asks the
-# Iranian nodes first, then (if none reached it) a few nodes outside Iran. The test starts as soon
-# as either side reaches it. An IP that never answers is tested anyway after this long. 0 = no wait.
-ready_wait_sec: 600
-# check-host.net pacing (its limits are not documented, so both values are cautious):
-check_spacing_sec: 60             # between two checks of the SAME IP
+# panel mode: start the next test IP while ArvanCloud is still removing the previous one (that can
+# take minutes); the removal is confirmed in the background, and the server never holds more than
+# max_public_ips_per_server public IPs. false = wait for each removal before the next IP.
+overlap_release: true
+# panel mode: the first check of a new IP runs new_ip_settle_sec after it was added. Until some node
+# answers (the panel may still be setting it up), it is repeated every check_spacing_sec; the first
+# check that gets an answer counts as check 1. Nobody answers within ready_wait_sec: DOWN.
+new_ip_settle_sec: 20
+ready_wait_sec: 300
+# check-host.net pacing (its limits are not documented):
+check_spacing_sec: 30             # between two checks of the SAME IP
 checkhost_min_spacing_sec: 30     # between any two requests, from ALL servers together
-# One server alone sends one request per 60 s. Servers tested at the same time interleave, up to
-# one request per 30 s. If check-host starts refusing requests, the script waits 2 minutes and
-# that check may come out unclear: then set checkhost_min_spacing_sec to 60.
+# If check-host starts refusing requests, the script waits 2 minutes and that check may come out
+# unclear: then set both to 60.
 nic_appear_timeout_sec: 120
 port_active_timeout_sec: 180
 release_timeout_sec: 600         # ArvanCloud can take several minutes to remove an IP

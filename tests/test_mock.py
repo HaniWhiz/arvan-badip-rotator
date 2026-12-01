@@ -204,8 +204,8 @@ assert m.main(C + ["test", "--yes", "--rounds", "1", "--no-baseline"]) == 0
 assert [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
 c1.fail_add = None
 
-# crash after POST (pending left) -> refuses to test -> cleanup
-orig_cat, orig_rel = m.Agent._configure_and_test, m.Agent.release
+# a crash after the IP was added (the removal was never requested): the IP is left pending
+orig_cat, orig_req = m.Agent._configure_and_test, m.Agent.request_release
 
 
 def boom(self, p, r):
@@ -213,13 +213,17 @@ def boom(self, p, r):
 
 
 m.Agent._configure_and_test = boom
-m.Agent.release = lambda self, p: (_ for _ in ()).throw(KeyboardInterrupt())
+m.Agent.request_release = lambda self, p: (_ for _ in ()).throw(KeyboardInterrupt())
 m.main(C + ["test", "--yes", "--rounds", "1", "--no-baseline"])
-m.Agent._configure_and_test, m.Agent.release = orig_cat, orig_rel
+m.Agent._configure_and_test, m.Agent.request_release = orig_cat, orig_req
 assert m.State(S1).pending and len(c1.ports) == 2
-assert m.main(C + ["test", "--yes"]) == 1
-assert m.main(C + ["cleanup", "--yes"]) == 0
-assert [p["id"] for p in c1.ports] == ["p-mgmt-srv1"] and not m.State(S1).pending
+# the next run removes the leftover IP first, then tests as usual
+nd = len(c1.detached)
+assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
+assert len(c1.detached) == nd + 2 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+assert not m.State(S1).pending and not m.State(S1).releasing
+assert m.load_results()[-2]["error"] == "left by an interrupted run; released"
+assert m.main(C + ["cleanup", "--yes"]) == 0              # nothing left
 print("SINGLE OK")
 
 # ---- several servers, comma separated -------------------------------------------------
@@ -476,13 +480,6 @@ assert reach.cycle(S1, "test")["verdict"] == "BLOCKED"
 # nobody reaches it -> down
 failing.update({"de1.node", "us1.node", "sg1.node"})
 assert reach.cycle(S1, "test")["verdict"] == "DOWN"
-# readiness probe: Iran only asks the Iranian nodes, "outside" only nodes outside Iran
-seen_nodes.clear()
-failing.clear(); failing.update({"ir1.node", "ir2.node", "ir3.node"})
-assert reach.ready_probe(S1, "iran")["ok"] == 0 and set(seen_nodes) == {"ir1.node", "ir2.node", "ir3.node"}
-seen_nodes.clear()
-r = reach.ready_probe(S1, "outside")
-assert r["ok"] >= 1 and seen_nodes and not any(n.startswith("ir") for n in seen_nodes), (r, seen_nodes)
 print("REGIONS OK")
 
 # ---- DOWN verdict: diagnostics are collected before the release ---------------------------------
@@ -514,7 +511,7 @@ assert m.main(C + ["test", "--yes", "--rounds", "2"]) == 0
 assert len(scripts) == n_ssh, "panel mode must not use ssh"
 assert len(cloud["srv1"].detached) == nd + 2 and [p["id"] for p in cloud["srv1"].ports] == ["p-mgmt-srv1"]
 last = m.load_results()[-1]
-assert last["verdict"] == "GOOD" and last["mgmt_back"] is True and last["regions"]["europe"]["ok"] == 6, last
+assert last["verdict"] == "GOOD" and last["regions"]["europe"]["ok"] == 6, last
 assert os.path.isfile(os.path.join(home, "state.txt"))
 # all checks DOWN in panel mode: every cycle is run, then the IP is still released
 m.Reachability.cycle = lambda self, ip, purpose: {"verdict": "DOWN", "why": "mock", "ok": 0, "fail": 5,
@@ -522,58 +519,55 @@ m.Reachability.cycle = lambda self, ip, purpose: {"verdict": "DOWN", "why": "moc
                                                   "by_region": {"iran": {"ok": 0, "fail": 5, "unknown": 0}}}
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
 last = m.load_results()[-1]
-assert last["verdict"] == "DOWN" and len(last["cycles"]) == 2 and last["released"] is True, last
+assert last["verdict"] == "DOWN" and len(last["cycles"]) == 1 and last["released"] is True, last
 assert len(scripts) == n_ssh
 print("PANEL OK")
 
-# ---- panel mode: wait until the new IP answers (Iran first, then outside Iran) before testing ------
-up = {"after": 0, "probes": []}                  # the IP answers once `after` probes were sent
-
-
-def late_probe(self, ip, side):
-    up["probes"].append(side)
-    ok = len(up["probes"]) > up["after"] and (side == "iran" or up.get("outside_only"))
-    return {"side": side, "ok": 3 if ok else 0, "fail": 0 if ok else 3, "link": "l"}
+# ---- panel mode: check until the new IP answers; the first answered check counts as check 1 ---------
+up = {"after": 0, "cycles": 0}                   # the IP answers once `after` checks were sent
+DOWN_RES = {"verdict": "DOWN", "why": "mock", "ok": 0, "fail": 5, "unknown": 0, "control_ok": 0,
+            "outside_ok": 0, "outside_fail": 5, "ok_ratio": 0.0, "link": "l",
+            "by_region": {"iran": {"ok": 0, "fail": 5, "unknown": 0}}}
 
 
 def late_cycle(self, ip, purpose):            # DOWN everywhere until the IP is up
-    if len(up["probes"]) <= up["after"]:
-        return {"verdict": "DOWN", "why": "mock", "ok": 0, "fail": 5, "unknown": 0, "control_ok": 0,
-                "ok_ratio": 0.0, "link": "l", "by_region": {"iran": {"ok": 0, "fail": 5, "unknown": 0}}}
-    return dict(good)
+    up["cycles"] += 1
+    return dict(good) if up["cycles"] > up["after"] else dict(DOWN_RES)
 
 
-m.Reachability.ready_probe, m.Reachability.cycle = late_probe, late_cycle
-# 1) it answers from Iran at once: one probe, then the test
+m.Reachability.cycle = late_cycle
+# 1) it answers at once: that check is check 1, then one more check -> 2 checks in all
+up.update(after=0, cycles=0)
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
 last = m.load_results()[-1]
-assert up["probes"] == ["iran"] and last["ready"] is True and last["ready_from"] == "iran", (up, last)
+assert up["cycles"] == 2 and last["ready"] is True and len(last["cycles"]) == 2, (up, last)
 assert last["verdict"] == "GOOD", last
-# 2) the panel is slow: nobody answers for 2 tries; it keeps asking Iran first, then outside Iran
-up.update(after=4, probes=[])
+# 2) the panel is slow: nobody answers for 3 checks; the 4th answers and counts as check 1
+up.update(after=3, cycles=0)
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
 last = m.load_results()[-1]
-assert up["probes"] == ["iran", "outside", "iran", "outside", "iran"], up["probes"]
-assert last["ready"] is True and last["verdict"] == "GOOD", last          # before: DOWN
-# 3) only nodes outside Iran reach it (blocked in Iran): the test starts without waiting any longer
-up.update(after=0, probes=[], outside_only=True)
-m.Reachability.ready_probe = lambda self, ip, side: (up["probes"].append(side), {
-    "side": side, "ok": 3 if side == "outside" else 0, "fail": 0 if side == "outside" else 3, "link": "l"})[1]
+assert up["cycles"] == 5 and last["ready"] is True and len(last["cycles"]) == 2, (up, last)
+assert last["verdict"] == "GOOD", last                              # before: DOWN
+# 3) only nodes outside Iran reach it (blocked in Iran): that is an answer, the test goes on
+blocked = {"verdict": "BLOCKED", "why": "mock", "ok": 0, "fail": 5, "unknown": 0, "control_ok": 3,
+           "outside_ok": 3, "outside_fail": 0, "ok_ratio": 0.0, "link": "l",
+           "by_region": {"iran": {"ok": 0, "fail": 5, "unknown": 0}, "europe": {"ok": 3, "fail": 0, "unknown": 0}}}
+m.Reachability.cycle = lambda self, ip, purpose: dict(blocked)
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
 last = m.load_results()[-1]
-assert up["probes"] == ["iran", "outside"] and last["ready_from"] == "outside", (up, last)
-# 4) it never answers: the wait is bounded, then the IP is tested and released anyway
-up.update(after=10 ** 6, probes=[], outside_only=False)
-m.Reachability.ready_probe = late_probe
+assert last["ready_from"] == "outside" and last["verdict"] == "BAD" and len(last["cycles"]) == 2, last
+# 4) it never answers: the wait is bounded (ready_wait_sec / check_spacing_sec + 1 checks), then DOWN
+m.Reachability.cycle = late_cycle
+up.update(after=10 ** 6, cycles=0)
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
 last = m.load_results()[-1]
 assert last["ready"] is False and last["verdict"] == "DOWN" and last["released"] is True, last
-assert len(up["probes"]) == 2 * (600 // 60 + 1), len(up["probes"])
-# 5) ready_wait_sec: 0 turns the wait off
-up.update(probes=[])
+assert up["cycles"] == 300 // 30 + 1 and len(last["cycles"]) == 1, (up, last)
+# 5) ready_wait_sec: 0 turns the wait off: the checks run once each
+up.update(after=0, cycles=0)
 assert m.main(yaml("management_ip: %s\nready_wait_sec: 0\n" % S1) + ["test", "--yes", "--rounds", "1"]) == 0
-assert up["probes"] == []
-m.Reachability.ready_probe = lambda self, ip, side: {"side": side, "ok": 3, "fail": 0, "link": "l"}
+assert up["cycles"] == 2
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
 print("READY OK")
 
 # ---- results.csv is rebuilt from results.jsonl: same columns in every row, current rules -------------
@@ -751,7 +745,7 @@ def ch_http(self, method, url, headers=None, json_body=None, idempotent=None, re
 
 m.Http.request = ch_http
 cp = m.server_config(m.load_config({}, None), S1, 0, 1)
-assert cp["CHECKHOST_MIN_SPACING_SEC"] == 30 and cp["CHECK_SPACING_SEC"] == 60
+assert cp["CHECKHOST_MIN_SPACING_SEC"] == 30 and cp["CHECK_SPACING_SEC"] == 30
 lg = m.EventLog(cp, quiet=True)
 ch_a, ch_b = m.CheckHost(cp, m.Http(cp, lg), lg), m.CheckHost(cp, m.Http(cp, lg), lg)     # two servers
 m.CheckHost.last_submit = 0.0
@@ -779,7 +773,7 @@ m.CheckHost.last_submit = 0.0
 naps.clear()
 C = yaml("management_ip: %s\n" % S1)
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
-assert any(59 <= x <= 60 for x in naps), naps         # the IP's second check: 60 s after its first
+assert any(29 <= x <= 30 for x in naps), naps         # the IP's second check: 30 s after its first
 m.nap = real_nap
 print("PACING OK")
 
@@ -1005,3 +999,110 @@ except m.AgentError as e:
     print("rejected:", e)
 m.ArvanAPI.call = base_call
 print("SERVER BLOCKS OK")
+
+# ---- overlap: the next IP starts while ArvanCloud is still removing the previous one ----------------
+# A removal finishes after `reads` port listings; the background confirmation's listings take a
+# moment each, so the main thread really does go on while a removal is under way.
+slow = {"reads": 40, "removing": {}, "max_ips": 0, "busy_refusals": 0, "busy": True}
+base_call3, base_req3 = m.ArvanAPI.call, m.Http.request
+pause = threading.Event()
+
+
+def slow_cloud(self, method, url, body=None, idempotent=None, allow_404=False, empty_body=False):
+    c = cloud["srv1"]
+    if method == "PATCH" and url.endswith("/detach"):
+        pid = url.split("/networks/")[1].split("/")[0]
+        if any(p["id"] == pid for p in c.ports):
+            slow["removing"].setdefault(pid, slow["reads"])
+        return {}
+    if method == "GET" and url.endswith("/networks"):
+        if threading.current_thread().name.startswith("release-"):
+            pause.wait(0.005)                                     # ArvanCloud takes its time
+        for pid in list(slow["removing"]):
+            slow["removing"][pid] -= 1
+            if slow["removing"][pid] <= 0:
+                del slow["removing"][pid]
+                c.detached.append(pid)
+                c.ports = [p for p in c.ports if p["id"] != pid]
+        slow["max_ips"] = max(slow["max_ips"], len(c.ports))
+    return base_call3(self, method, url, body, idempotent, allow_404, empty_body)
+
+
+def busy_request(self, method, url, headers=None, json_body=None, idempotent=None, retries=None,
+                 timeout=None, raw_body=None):
+    if method == "POST" and "/add-public-ip" in url and slow["busy"] and slow["removing"]:
+        slow["busy_refusals"] += 1                                # OpenStack: one change at a time
+        return m.HttpResponse(409, {}, b'{"message":"Cannot attach_interface while in task_state deleting"}', url)
+    return base_req3(self, method, url, headers, json_body, idempotent, retries, timeout, raw_body)
+
+
+m.ArvanAPI.call, m.Http.request = slow_cloud, busy_request
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
+C = yaml("management_ip: %s\nmax_public_ips_per_server: 3\n" % S1)
+nd, rows0 = len(c1.detached), len(m.load_results())
+# a) the server refuses new IPs while one is being removed: asked again, never stopped
+buf = _io2.StringIO()
+with _ctx2.redirect_stdout(buf):
+    rc = m.main(C + ["test", "--yes", "--rounds", "3"])
+out3 = buf.getvalue()
+assert rc == 0, out3[-1500:]
+assert slow["busy_refusals"] > 0 and "server is busy" in out3, (slow, out3[-800:])
+assert len(c1.detached) == nd + 3 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+new3 = m.load_results()[rows0:]
+assert len(new3) == 3 and all(r["released"] is True and r["verdict"] == "GOOD" for r in new3), new3
+assert not m.State(S1).pending and not m.State(S1).releasing
+# b) the server accepts new IPs during a removal: they overlap, but never above the limit (3)
+slow.update(busy=False, max_ips=0)
+nd = len(c1.detached)
+buf = _io2.StringIO()
+with _ctx2.redirect_stdout(buf):
+    assert m.main(C + ["test", "--yes", "--rounds", "4"]) == 0
+assert slow["max_ips"] == 3, slow                       # mgmt + one being removed + the new one
+assert "at its limit of 3 public IPs" in buf.getvalue()
+assert len(c1.detached) == nd + 4 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+assert not m.State(S1).releasing
+# c) overlap_release: false waits for each removal (never more than mgmt + 1)
+slow.update(max_ips=0)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(yaml("management_ip: %s\noverlap_release: false\n" % S1) + ["test", "--yes", "--rounds", "2"]) == 0
+assert slow["max_ips"] == 2, slow
+# d) a removal left unconfirmed by an earlier run is finished by the next run, and its result is kept
+st = m.State(S1)
+leftover = {"port_id": "p-srv1-left", "ip": "185.1.1.250", "ports_before": [], "run_id": "old", "round": 1}
+c1.ports.append({"id": "p-srv1-left", "ips": ["185.1.1.250"], "mac_address": "cc:01"})
+st.data["releasing"] = [{"pend": leftover, "rec": {"server": S1, "ip": "185.1.1.250", "round": 1,
+                                                   "verdict": "GOOD", "cycles": [dict(good)], "released": None},
+                         "recorded": False}]
+st.save()
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
+assert "p-srv1-left" not in [p["id"] for p in c1.ports] and not m.State(S1).releasing
+assert any(r.get("ip") == "185.1.1.250" and r.get("released") is True for r in m.load_results())
+m.ArvanAPI.call, m.Http.request = base_call3, base_req3
+print("OVERLAP OK")
+
+# ---- Ctrl-C while earlier IPs are still being removed: everything is still removed --------------------
+m.ArvanAPI.call, m.Http.request = slow_cloud, busy_request
+slow.update(busy=False, reads=60, removing={})
+calls = {"n": 0}
+
+
+def ctrl_c_on_third_check(self, ip, purpose):
+    calls["n"] += 1
+    if calls["n"] == 3:                     # round 2, first check: round 1's IP is still being removed
+        assert slow["removing"], "round 1's IP should still be under removal here"
+        raise KeyboardInterrupt
+    return dict(good)
+
+
+m.Reachability.cycle = ctrl_c_on_third_check
+C = yaml("management_ip: %s\n" % S1)
+nd = len(c1.detached)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    rc = m.main(C + ["test", "--yes", "--rounds", "5"])
+assert rc == 4, rc
+assert len(c1.detached) == nd + 2 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"], c1.ports
+assert not m.State(S1).pending and not m.State(S1).releasing
+m.ArvanAPI.call, m.Http.request = base_call3, base_req3
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
+print("CTRL-C OVERLAP OK")

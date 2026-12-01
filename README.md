@@ -17,11 +17,15 @@ The management IP is never released, and neither is its port or any port that ex
 
 **`panel` (default).** On ArvanCloud the panel does it: when an IP is added it writes the netplan config and the route on the server, and when the IP is deleted it removes them. While a test IP is attached the **management IP is unusable**, so in this mode the script never uses SSH:
 
-1. Add the IP through the API.
-2. Wait `new_ip_settle_sec` (45 s) for the panel to configure it.
-3. Wait until the IP answers (`ready_wait_sec`, up to 600 s). Each try asks the Iranian nodes first; if none reaches the IP, it asks a few nodes outside Iran. As soon as either side reaches it, the test starts. The panel sometimes needs several minutes, and an IP tested before it is up looks `DOWN` everywhere. An IP that never answers is tested anyway and comes out `DOWN`.
-4. Test it from Iran and the other regions.
-5. Remove it through the API and wait for the management IP to answer again.
+1. Add the IP through the API. If ArvanCloud answers that the server is busy (it may still be removing the previous test IP), the script asks again every 10 s; a refusal creates nothing.
+2. After `new_ip_settle_sec` (20 s), check it from Iran and the other regions in one request. The panel needs a variable time to set up a new IP, and an IP checked too early looks `DOWN` everywhere, so until some node answers the check is repeated every `check_spacing_sec` (30 s). The first check that gets an answer counts as check 1. An IP nobody answers within `ready_wait_sec` (300 s) is `DOWN`.
+3. Check it again (`checks_per_ip`, 2 checks in all).
+4. Ask ArvanCloud to remove it, and **go straight on to the next IP**. The removal can take several minutes; it is confirmed in the background (the request is repeated every `release_retry_sec`), and the result row is written once the IP is gone. The server never holds more than `max_public_ips_per_server` (4) public IPs: if it would, the script waits for a removal to finish. `overlap_release: false` waits for each removal instead.
+5. At the end of the run, wait until every test IP is confirmed removed, then for the management IP to answer again.
+
+In a simulation with the timings seen on ArvanCloud (add 15 s, panel 40 s, removal 4 min), this takes about 2.7 min per IP, against 8 min before. If ArvanCloud refuses to add an IP while it is removing another one, it is about 5.8 min per IP. `checks_per_ip: 1` is faster still, at the cost of a second opinion.
+
+A test IP left behind by an interrupted run (Ctrl-C, a closed laptop) is removed automatically at the start of the next run; `cleanup --yes` does the same without starting a run.
 
 Only the API key is needed. `ssh_user` and `ssh_key` are ignored.
 
@@ -128,8 +132,8 @@ A value written into the YAML file is stored in plain text, so `chmod 600` the f
 **Several servers:**
 - `test` runs all servers **at the same time** (panel mode). Each server does its own rounds, and every output line starts with that server's management IP.
 - `test --sequential`, or `parallel: false` in the YAML file, tests one server after another. `vm_config_mode: ssh` is always one after another.
-- check-host.net requests are paced. Two checks of the same IP are `check_spacing_sec` (60 s) apart, and all servers together send at most one request per `checkhost_min_spacing_sec` (30 s). One server alone therefore sends one request a minute, and several servers interleave theirs.
-- In a simulation with the timings of a real run, 2 servers finished 1.9× faster than one after another, 3 servers 2.4×, and 5 servers 3.0×. It is not N× because the servers share the check-host queue.
+- check-host.net requests are paced. Two checks of the same IP are `check_spacing_sec` (30 s) apart, and all servers together send at most one request per `checkhost_min_spacing_sec` (30 s).
+- Several servers are not N× faster than one, because they share the check-host queue.
 - check-host's limits are not documented. If it starts refusing requests, the script waits 2 minutes and that check may come out unclear; set `checkhost_min_spacing_sec: 60` in that case.
 - **Ctrl-C** stops every server. Each one first releases the test IP it has attached.
 - The other commands (`init`, `preflight`, `cleanup`, ...) go through the servers one after another. `--server IP` limits any command to one of them.
@@ -153,7 +157,7 @@ Every check runs from Iran and from several other regions at once (Europe, USA, 
 | `GOOD` | reachable from Iran **and** from outside Iran |
 | `BAD`, Iran only | Iran reaches it, but not a single node outside Iran does |
 | `BAD`, blocked in Iran | nodes outside Iran reach it, but Iran does not |
-| `DOWN` | no region reaches it, even after waiting `ready_wait_sec` for it to come up: a fault on the server or in the network, not a block |
+| `DOWN` | no region reaches it, even after checking for `ready_wait_sec` (300 s) for it to come up: a fault on the server or in the network, not a block |
 | `MIXED` | the checks of that IP disagree |
 | `INCONCLUSIVE` | too few nodes answered |
 
