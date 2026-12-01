@@ -112,12 +112,19 @@ DEFAULTS: Dict[str, Any] = {
     #            the management IP is unusable, so NO ssh is used during a test.
     #   ssh   -> this script configures the NIC over ssh (images where nothing does it).
     "VM_CONFIG_MODE": "panel",
-    "NEW_IP_SETTLE_SEC": 45,          # panel mode: wait for the panel to configure the new IP
+    "NEW_IP_SETTLE_SEC": 20,          # panel mode: wait before the first check of a new IP
     "DOWN_RETRY_WAIT_SEC": 60,        # panel mode: wait before re-checking an IP that looked DOWN
-    # panel mode: before the real test, wait until the new IP answers. Each try asks the
-    # Iranian nodes first; if none reaches it, it asks a few nodes outside Iran. The test starts
-    # as soon as either side reaches the IP, or after READY_WAIT_SEC (0 = do not wait).
-    "READY_WAIT_SEC": 600,
+    # panel mode: the panel needs a variable time to configure a new IP. The first check of
+    # an IP (from Iran and outside Iran at once) is repeated every CHECK_SPACING_SEC until some
+    # node answers; that check then counts as check 1. An IP nobody answers within
+    # READY_WAIT_SEC is recorded as DOWN (0 = no waiting: the checks run once).
+    "READY_WAIT_SEC": 300,
+    # panel mode: start the next test IP while ArvanCloud is still removing the previous one
+    # (it can take minutes). The removal is confirmed in the background, and the server never
+    # holds more than MAX_PUBLIC_IPS_PER_SERVER public IPs. false = wait for each removal.
+    "OVERLAP_RELEASE": True,
+    "BUSY_RETRY_SEC": 10,             # server busy (e.g. still removing an IP): ask again after this
+    "DOWN_PING_CHECK": False,         # panel mode: one extra ping check for an IP that is DOWN
     "MGMT_RETURN_WAIT_SEC": 90,       # panel mode: wait for management to answer after a release
     # ssh mode: a guard loop runs ON THE VM during a test. Every second it restores the
     # management rule/route and the test IP's rule/route, and removes a default route
@@ -151,7 +158,7 @@ DEFAULTS: Dict[str, Any] = {
     # E.g. 5 with 3 servers: the servers take turns until 5 IPs were tested.
     "TOTAL_IPS": 0,
     "CHECKS_PER_IP": 2,               # check-host cycles per test IP
-    "ROUND_SPACING_SEC": 60,          # pause between rounds
+    "ROUND_SPACING_SEC": 0,           # pause between rounds
     "BASELINE_CHECK": False,          # off: the management IP is known good, never judged
     # Several management IPs: test all servers at the same time (panel mode only).
     # False = one server after another.
@@ -206,7 +213,7 @@ DEFAULTS: Dict[str, Any] = {
     #   CHECKHOST_MIN_SPACING_SEC  between any two requests, from all servers together
     # One server alone sends one request per CHECK_SPACING_SEC. Servers tested at the same
     # time interleave, up to one request per CHECKHOST_MIN_SPACING_SEC.
-    "CHECK_SPACING_SEC": 60,
+    "CHECK_SPACING_SEC": 30,
     "CHECKHOST_MIN_SPACING_SEC": 30,
     "CHECKHOST_RESULT_WAIT_SEC": 30,
     "CHECKHOST_RESULT_POLL_SEC": 3,
@@ -774,13 +781,21 @@ class State:
 
     def __init__(self, ip: str) -> None:
         self.path = os.path.join(server_dir(ip), "state.json")
-        self.data: Dict[str, Any] = {"pending": None, "runs": 0}
+        self.data: Dict[str, Any] = {"pending": None, "runs": 0, "releasing": []}
+        self.lock = threading.RLock()
         if os.path.isfile(self.path):
             with open(self.path, encoding="utf-8") as fh:
                 self.data.update(json.load(fh))
+        self.data.setdefault("releasing", [])
 
     def save(self) -> None:
-        _write_json_atomic(self.path, self.data)
+        with self.lock:
+            _write_json_atomic(self.path, self.data)
+
+    @property
+    def releasing(self) -> List[Dict[str, Any]]:
+        """Test IPs whose removal was requested but not yet confirmed: [{pend, rec, recorded}]."""
+        return self.data["releasing"]
 
     @property
     def pending(self) -> Optional[Dict[str, Any]]:
@@ -1404,21 +1419,6 @@ class Reachability:
             return "%s://%s:%d%s" % ("https" if port == 443 else "http", ip, port, self.cfg["CHECK_HTTP_PATH"])
         return ip
 
-    def ready_probe(self, ip: str, side: str) -> Dict[str, Any]:
-        """Is the new IP up yet? side "iran" asks the Iranian nodes, "outside" a few nodes
-        outside Iran. -> {"side", "ok", "fail", "link"}. Not a verdict: only "does anyone answer"."""
-        ctype = self.cfg["CHECK_TYPE"]
-        if side == "iran":
-            nodes = self.ch.probe_nodes()
-        else:
-            nodes = [n for n in self.ch.control_nodes() if n not in set(self.ch.probe_nodes())]
-        raw, accepted, link = self.ch.run(ctype, self.target(ip), nodes)
-        kinds = [classify_node_result(ctype, raw.get(n))[0] for n in accepted]
-        res = {"side": side, "ok": kinds.count("ok"), "fail": kinds.count("fail"), "link": link}
-        self.log.event("info" if res["ok"] else "warning", "ready_probe", ip=ip, side=side,
-                       reached="%d/%d" % (res["ok"], res["ok"] + res["fail"]), link=link)
-        return res
-
     def cycle(self, ip: str, purpose: str) -> Dict[str, Any]:
         ctype = self.cfg["CHECK_TYPE"]
         if ctype not in ("tcp", "ping", "http"):
@@ -1975,6 +1975,13 @@ echo down
 # =============================================================================
 # The agent
 # =============================================================================
+def _server_busy(exc: "ApiError") -> bool:
+    """A refusal because the server is in the middle of another change (OpenStack: task_state)."""
+    text = str(exc).lower()
+    return exc.status in (409, 423) or any(w in text for w in (
+        "task_state", "busy", "in progress", "locked", "another operation", "try again later"))
+
+
 class Agent:
     def __init__(self, cfg: Dict[str, Any], log: EventLog, dry_run: bool = False,
                  need_key: bool = True):
@@ -1992,6 +1999,9 @@ class Agent:
         if cfg["VM_CONFIG_MODE"] not in ("panel", "ssh"):
             raise AgentError("vm_config_mode must be panel or ssh")
         self.panel = cfg["VM_CONFIG_MODE"] == "panel"
+        self.release_threads: List[threading.Thread] = []
+        self.release_failed: List[str] = []
+        self.last_rows: List[Dict[str, Any]] = []
 
     # ---------------------------------------------------------------- helpers --
     @staticmethod
@@ -2295,15 +2305,18 @@ class Agent:
                 self.log.info("mgmt_route_unpinned")
 
     # --------------------------------------------------------------- release --
-    def release(self, pend: Dict[str, Any]) -> bool:
-        """Remove the test IP from the OS and detach its port. Guarded: never mgmt/pre-existing."""
+    def _check_releasable(self, pend: Dict[str, Any]) -> None:
         port_id, ip = pend.get("port_id"), pend.get("ip")
         prot_ports, prot_ips = self._protected()
-        if not port_id:
-            return False
         if port_id in prot_ports or ip in prot_ips or port_id in set(pend.get("ports_before") or []):
             raise AbortRun("SAFETY: refusing to release %s/%s: it is the management port or existed "
                            "before this round" % (ip, port_id))
+
+    def request_release(self, pend: Dict[str, Any]) -> None:
+        """Ask ArvanCloud to remove the test IP (quick). Guarded: never the management port or a
+        port that existed before the round. Confirming it is confirm_release()."""
+        port_id, ip = pend.get("port_id"), pend.get("ip")
+        self._check_releasable(pend)
         # OS side first (best effort; detaching the port removes the NIC anyway)
         with contextlib.suppress(AgentError):
             if self.panel:
@@ -2312,23 +2325,34 @@ class Agent:
                                      T=pend.get("table") or self.cfg["POLICY_TABLE"]) + TESTIP_DOWN_SH)
         if any(x["port_id"] == port_id for x in self.api.public_inventory()):
             self.log.info("release_request", ip=ip, port_id=port_id)
-            try:
-                self.api.detach_port(port_id)
-            except AmbiguousRequestError as exc:
-                self.log.warning("release_ambiguous", error=str(exc))
-            except ApiError as exc:
-                # e.g. a second request while the first is still being carried out. Whether the
-                # IP is really gone is decided below, from what the API lists.
-                if exc.kind != "not_found":
-                    self.log.warning("release_request_refused", ip=ip, error=str(exc))
+            self._send_detach(pend)
+
+    def _send_detach(self, pend: Dict[str, Any]) -> None:
+        try:
+            self.api.detach_port(pend["port_id"])
+        except AmbiguousRequestError as exc:
+            self.log.warning("release_ambiguous", error=str(exc))
+        except ApiError as exc:
+            # e.g. a second request while the first is still being carried out. Whether the
+            # IP is really gone is decided from what the API lists.
+            if exc.kind != "not_found":
+                self.log.warning("release_request_refused", ip=pend.get("ip"), error=str(exc))
+
+    def confirm_release(self, pend: Dict[str, Any]) -> bool:
+        """Wait until neither the port listing nor the server's address list has the test IP.
+        The removal is requested again every RELEASE_RETRY_SEC; gives up after RELEASE_TIMEOUT_SEC."""
+        port_id, ip = pend.get("port_id"), pend.get("ip")
 
         def still_attached() -> bool:
-            # the port listing AND the server's own address list must both drop the IP
-            in_ports = any(x["port_id"] == port_id or x["ip"] == ip for x in self.api.public_inventory())
-            in_server = ip in ArvanAPI.server_ipv4s(self.api.get_server())
-            return in_ports or in_server
+            inv = self.api.public_inventory()
+            if any(x["port_id"] == port_id for x in inv):
+                return True
+            if any(x["ip"] == ip for x in inv):       # ArvanCloud handed the same IP to a new port
+                return False
+            return ip in ArvanAPI.server_ipv4s(self.api.get_server())
 
-        deadline = time.time() + float(self.cfg["RELEASE_TIMEOUT_SEC"])
+        start = time.time()
+        deadline = start + float(self.cfg["RELEASE_TIMEOUT_SEC"])
         retry = float(self.cfg["RELEASE_RETRY_SEC"])
         gone = False
         while True:
@@ -2337,20 +2361,115 @@ class Agent:
                 break
             if any(x["port_id"] == port_id for x in self.api.public_inventory()):
                 self.log.warning("release_request_again", ip=ip, port_id=port_id,
-                                 detail="still attached after %ds; asking ArvanCloud again" % int(retry))
-                try:
-                    self.api.detach_port(port_id)
-                except AmbiguousRequestError as exc:
-                    self.log.warning("release_ambiguous", error=str(exc))
-                except ApiError as exc:
-                    if exc.kind != "not_found":
-                        self.log.warning("release_request_refused", ip=ip, error=str(exc))
+                                 detail="still attached after %ds; asking ArvanCloud again" % int(time.time() - start))
+                self._send_detach(pend)
         if not gone:
             self.log.error("release_not_confirmed", ip=ip, port_id=port_id,
                            detail="the API still lists the IP on the server; remove it in the panel")
             return False
-        self.log.info("released", ip=ip, port_id=port_id)
+        self.log.info("released", ip=ip, port_id=port_id, took_sec=int(time.time() - start))
         return True
+
+    def release(self, pend: Dict[str, Any]) -> bool:
+        """Request the removal of the test IP and wait until it is confirmed."""
+        if not pend.get("port_id"):
+            return False
+        self.request_release(pend)
+        return self.confirm_release(pend)
+
+    # ------------------------------------------------- removal in the background --
+    def _release_in_background(self, pend: Dict[str, Any], rec: Optional[Dict[str, Any]],
+                               recorded: bool = False) -> None:
+        """The removal of `pend` was requested. Confirm it in a background thread, then write the
+        IP's result row. Recorded in state.json, so an interrupted run finishes it next time."""
+        entry = {"pend": pend, "rec": rec, "recorded": recorded}
+        with self.state.lock:
+            if not any((e.get("pend") or {}).get("port_id") == pend.get("port_id") for e in self.state.releasing):
+                self.state.releasing.append(entry)
+            if (self.state.pending or {}).get("port_id") == pend.get("port_id"):
+                self.state.data["pending"] = None
+            self.state.save()
+
+        def work() -> None:
+            with shielded():
+                try:
+                    ok = self.confirm_release(pend)
+                except Exception as exc:  # noqa: BLE001 - a failed confirmation must not vanish
+                    self.log.error("release_error", ip=pend.get("ip"), error=str(exc))
+                    ok = False
+                self._release_done(pend, rec, recorded, ok)
+
+        th = threading.Thread(target=work, name="release-%s" % pend.get("ip"), daemon=True)
+        self.release_threads.append(th)
+        th.start()
+
+    def _release_done(self, pend: Dict[str, Any], rec: Optional[Dict[str, Any]], recorded: bool,
+                      ok: bool) -> None:
+        if rec is not None:
+            rec["released"] = ok
+            if not ok:
+                rec["error"] = ((rec.get("error") or "") + "; removal not confirmed").lstrip("; ")
+        if not recorded:
+            append_result(rec if rec is not None else {
+                "server": self.cfg["MANAGEMENT_IP"], "run_id": pend.get("run_id"), "round": pend.get("round"),
+                "ip": pend.get("ip"), "port_id": pend.get("port_id"), "finished_at": iso(),
+                "verdict": "ERROR", "released": ok, "error": "left by an interrupted run; released"})
+        elif ok:                                     # its row was written earlier as "not released"
+            append_result({"server": self.cfg["MANAGEMENT_IP"], "run_id": pend.get("run_id"),
+                           "round": pend.get("round"), "ip": pend.get("ip"), "port_id": pend.get("port_id"),
+                           "finished_at": iso(), "verdict": "RELEASED", "released": True})
+        with self.state.lock:
+            if ok:
+                self.state.data["releasing"] = [e for e in self.state.releasing
+                                                if (e.get("pend") or {}).get("port_id") != pend.get("port_id")]
+            else:
+                for e in self.state.releasing:
+                    if (e.get("pend") or {}).get("port_id") == pend.get("port_id"):
+                        e["recorded"] = True
+                self.release_failed.append(pend.get("ip"))
+            self.state.save()
+
+    def _releases_in_flight(self) -> int:
+        return sum(1 for t in self.release_threads if t.is_alive())
+
+    def _wait_background_releases(self) -> None:
+        alive = self._releases_in_flight()
+        if alive:
+            self.log.say("\nwaiting for ArvanCloud to finish removing %d test IP(s) ..." % alive)
+        for t in self.release_threads:
+            while t.is_alive():
+                t.join(0.5)
+
+    def _resume_leftovers(self) -> int:
+        """Test IPs left by an interrupted run: the IP of an unfinished round, and IPs whose
+        removal was never confirmed. Their removal is (re)started in the background."""
+        n = 0
+        pend = self.state.pending
+        if pend and not pend.get("port_id"):         # stopped between the request and its result
+            found = self._find_new_port(pend.get("ports_before") or [])
+            if found:
+                pend.update(ip=found["ip"], port_id=found["port_id"], mac=found["mac"])
+            else:
+                self.state.data["pending"] = None
+                self.state.save()
+                pend = None
+        if pend and pend.get("port_id"):
+            self.log.say("a test IP from an interrupted run is still attached: removing %s" % pend["ip"])
+            self.request_release(pend)
+            self._release_in_background(pend, None)
+            n += 1
+        for e in list(self.state.releasing):
+            p = e.get("pend") or {}
+            if not p.get("port_id") or any(t.name == "release-%s" % p.get("ip") and t.is_alive()
+                                           for t in self.release_threads):
+                continue
+            self.log.say("finishing the removal of %s (requested by an earlier run)" % p.get("ip"))
+            with contextlib.suppress(AgentError):
+                if any(x["port_id"] == p["port_id"] for x in self.api.public_inventory()):
+                    self._send_detach(p)
+            self._release_in_background(p, e.get("rec"), bool(e.get("recorded")))
+            n += 1
+        return n
 
     def _find_new_port(self, ports_before: List[str]) -> Optional[Dict[str, Any]]:
         new = [x for x in self.api.public_inventory() if x["port_id"] not in set(ports_before)]
@@ -2365,14 +2484,27 @@ class Agent:
         rec: Dict[str, Any] = {"server": cfg["MANAGEMENT_IP"], "run_id": run_id, "round": n, "started_at": iso(), "ip": None,
                                "port_id": None, "verdict": "ERROR", "cycles": [], "links": [],
                                "released": None, "error": None}
-        inv = self.api.public_inventory()
-        mg = [x for x in inv if x["port_id"] == cfg["MANAGEMENT_PORT_ID"] and x["ip"] == cfg["MANAGEMENT_IP"]]
-        if not mg:
-            raise AbortRun("management IP %s is no longer on port %s; stopping"
-                           % (cfg["MANAGEMENT_IP"], cfg["MANAGEMENT_PORT_ID"]))
-        if len(inv) >= int(cfg["MAX_PUBLIC_IPS_PER_SERVER"]):
-            raise AbortRun("server already has %d public IPv4 (cap %s); release extras in the panel"
-                           % (len(inv), cfg["MAX_PUBLIC_IPS_PER_SERVER"]))
+        said = False
+        while True:
+            if self.release_failed:
+                raise AbortRun("the removal of test IP(s) %s could NOT be confirmed; stopping. Run "
+                               "`%s cleanup --yes` or remove them in the panel"
+                               % (", ".join(self.release_failed), PROJECT))
+            inv = self.api.public_inventory()
+            mg = [x for x in inv if x["port_id"] == cfg["MANAGEMENT_PORT_ID"] and x["ip"] == cfg["MANAGEMENT_IP"]]
+            if not mg:
+                raise AbortRun("management IP %s is no longer on port %s; stopping"
+                               % (cfg["MANAGEMENT_IP"], cfg["MANAGEMENT_PORT_ID"]))
+            if len(inv) < int(cfg["MAX_PUBLIC_IPS_PER_SERVER"]):
+                break
+            if not self._releases_in_flight():
+                raise AbortRun("server already has %d public IPv4 (cap %s); release extras in the panel"
+                               % (len(inv), cfg["MAX_PUBLIC_IPS_PER_SERVER"]))
+            if not said:
+                self.log.say("  the server is at its limit of %s public IPs; waiting for ArvanCloud to "
+                             "remove a previous test IP ..." % cfg["MAX_PUBLIC_IPS_PER_SERVER"])
+                said = True
+            nap(5)
         ports_before = sorted({p["port_id"] for p in self.api.ports() if p["port_id"]})
         pend: Dict[str, Any] = {"run_id": run_id, "round": n, "ports_before": ports_before,
                                 "add_sent_at": iso(), "table": int(cfg["POLICY_TABLE"])}
@@ -2411,6 +2543,7 @@ class Agent:
         pend.update(ip=new["ip"], port_id=new["port_id"], mac=new.get("mac") or "")
         self.state.save()
         rec.update(ip=new["ip"], port_id=new["port_id"], seen_before=new["ip"] in seen)
+        self.last_rows.append(rec)                          # this run's report
         self.log.info("allocated", round=n, ip=new["ip"], port_id=new["port_id"], mac=new.get("mac"),
                       seen_before=rec["seen_before"])
         try:
@@ -2421,18 +2554,42 @@ class Agent:
             if isinstance(exc, AbortRun):
                 rec["abort"] = True
         finally:
-            # ---- 4) release (always; a stop request waits until it is done) -------
+            # ---- 4) release (always; a stop request waits until it is requested) ---
             with shielded():
+                self._finish_rec(rec)
+                background = self.panel and bool(cfg["OVERLAP_RELEASE"])
                 try:
-                    rec["released"] = self.release(pend)
+                    self.request_release(pend)
+                    requested = True
                 except (AgentError, TransientError) as exc:
+                    requested = False
                     rec["released"] = False
                     rec["error"] = ((rec["error"] or "") + "; release: %s" % exc).lstrip("; ")
-                if rec["released"]:
-                    self.state.data["pending"] = None
-                    self.state.save()
-                    if self.panel:
-                        rec["mgmt_back"] = self._mgmt_back()
+                if requested and background:
+                    self._release_in_background(pend, rec)
+                else:
+                    if requested:
+                        try:
+                            rec["released"] = self.confirm_release(pend)
+                        except (AgentError, TransientError) as exc:
+                            rec["released"] = False
+                            rec["error"] = ((rec["error"] or "") + "; release: %s" % exc).lstrip("; ")
+                    if rec["released"]:
+                        self.state.data["pending"] = None
+                        self.state.save()
+                    append_result(rec)
+        self.log.info("round_result", round=n, ip=rec["ip"], verdict=rec["verdict"],
+                      why=rec.get("reason") or "", regions=rec["regions_text"],
+                      released="being removed in the background" if rec["released"] is None else rec["released"])
+        if rec["released"] is False:
+            raise AbortRun("test IP %s (port %s) could NOT be confirmed released; stopping. Run "
+                           "`%s cleanup --yes` or detach it in the panel" % (rec["ip"], rec["port_id"], PROJECT))
+        if rec.get("abort"):
+            raise AbortRun(rec["error"])
+        return rec
+
+    def _finish_rec(self, rec: Dict[str, Any]) -> None:
+        """The verdict of a tested IP, from its checks."""
         rec["finished_at"] = iso()
         vs = [c["verdict"] for c in rec["cycles"]]
         rec["regions_text"] = regions_text(rec.get("regions") or {})
@@ -2442,24 +2599,27 @@ class Agent:
                    best_ok_ratio=max([c.get("ok_ratio") or 0 for c in rec["cycles"]] or [None]))
         if vs:
             rec["verdict"], rec["reason"] = aggregate_verdict(vs)
-        append_result(rec)
-        self.log.info("round_result", round=n, ip=rec["ip"], verdict=rec["verdict"],
-                      why=rec.get("reason") or "", regions=rec["regions_text"], released=rec["released"])
-        if not rec["released"] or rec.get("abort"):
-            getattr(self, "last_rows", []).append(rec)        # shown in this run's report
-        if not rec["released"]:
-            raise AbortRun("test IP %s (port %s) could NOT be confirmed released; stopping. Run "
-                           "`%s cleanup --yes` or detach it in the panel" % (rec["ip"], rec["port_id"], PROJECT))
-        if rec.get("abort"):
-            raise AbortRun(rec["error"])
-        return rec
 
     def _allocate_call(self) -> Any:
         """Send add-public-ip with the default firewall: {"type": "ipv4", "security_groups": [id]}.
-        ArvanCloud refuses a request with no firewall, and a refusal creates nothing."""
+        ArvanCloud refuses a request with no firewall, and a refusal creates nothing, so a
+        refusal because the server is busy (e.g. still removing an IP) is asked again."""
         fw = self.api.firewall_for_new_ip()
         self.log.info("allocate_firewall", firewall_name=self.cfg.get("FIREWALL_NAME"), firewall_ids=fw)
-        return self.api.add_public_ip({"type": self.cfg["IP_TYPE"], "security_groups": fw})
+        body = {"type": self.cfg["IP_TYPE"], "security_groups": fw}
+        start, said = time.time(), False
+        while True:
+            try:
+                return self.api.add_public_ip(body)
+            except ApiError as exc:
+                limit = float(self.cfg["RELEASE_TIMEOUT_SEC"]) if self._releases_in_flight() else 60.0
+                if not _server_busy(exc) or time.time() - start >= limit:
+                    raise
+                if not said:
+                    self.log.say("  ArvanCloud says the server is busy (%s); asking again every %ss ..."
+                                 % (str(exc)[-120:], self.cfg["BUSY_RETRY_SEC"]))
+                    said = True
+                nap(float(self.cfg["BUSY_RETRY_SEC"]))
 
     def _configure_and_test(self, pend: Dict[str, Any], rec: Dict[str, Any]) -> None:
         cfg, ip = self.cfg, pend["ip"]
@@ -2474,13 +2634,14 @@ class Agent:
         if not self._wait_for(listed, cfg["PORT_ACTIVE_TIMEOUT_SEC"], 5):
             raise AgentError("port %s is not listed with a MAC address after %ss"
                              % (pend["port_id"], cfg["PORT_ACTIVE_TIMEOUT_SEC"]))
+        first: Optional[Dict[str, Any]] = None
         if self.panel:
             # the panel writes the netplan config and the route for the new IP by itself
             settle = float(cfg["NEW_IP_SETTLE_SEC"])
             self.log.info("waiting_for_panel", ip=ip, seconds=int(settle),
                           note="the panel configures the IP on the VM; management is unusable meanwhile")
             nap(settle)
-            self._wait_ready(ip, rec)
+            first = self._wait_ready(ip, rec)       # the first check anyone answered = check 1
         else:
             self._ssh_configure(pend, rec, port)
         # ---- informational: TCP from this Mac ----------------------------------------
@@ -2490,27 +2651,26 @@ class Agent:
                     rec["from_mac_tcp"] = True
             except OSError:
                 rec["from_mac_tcp"] = False
-        # ---- 3) test from Iran ---------------------------------------------------------
+        # ---- 3) test from Iran and outside Iran ---------------------------------------
+        if first is not None and rec.get("ready") is False:
+            self._record_cycle(rec, first)          # nobody answered within READY_WAIT_SEC: DOWN
+            if cfg["DOWN_PING_CHECK"]:
+                self._diagnose_down(pend, rec)
+            return
         for i in range(int(cfg["CHECKS_PER_IP"])):
             self.guard_beat()
-            if i or rec.get("ready_probes"):
-                self.log.say("  waiting for the next check of %s (checks of one IP are %ss apart) ..."
-                             % (ip, cfg["CHECK_SPACING_SEC"]))
-                nap(self.ch.last_own_submit + float(cfg["CHECK_SPACING_SEC"]) - time.time())
-            try:
-                res = self.reach.cycle(ip, "test-ip")
-            except InconclusiveError as exc:
-                res = {"verdict": INCONCLUSIVE, "why": str(exc)}
-            rec["cycles"].append({k: res.get(k) for k in ("verdict", "why", "ok", "fail", "unknown",
-                                                         "control_ok", "outside_ok", "outside_fail",
-                                                         "ok_ratio", "link") if k in res})
-            tot = rec.setdefault("regions", {})
-            for region, d in (res.get("by_region") or {}).items():
-                t = tot.setdefault(region, {"ok": 0, "fail": 0, "unknown": 0})
-                for k in ("ok", "fail", "unknown"):
-                    t[k] += int(d.get(k) or 0)
-            if res.get("link"):
-                rec["links"].append(res["link"])
+            if i == 0 and first is not None:
+                res = first
+            else:
+                if i or rec.get("ready_probes"):
+                    self.log.say("  waiting for the next check of %s (checks of one IP are %ss apart) ..."
+                                 % (ip, cfg["CHECK_SPACING_SEC"]))
+                    nap(self.ch.last_own_submit + float(cfg["CHECK_SPACING_SEC"]) - time.time())
+                try:
+                    res = self.reach.cycle(ip, "test-ip")
+                except InconclusiveError as exc:
+                    res = {"verdict": INCONCLUSIVE, "why": str(exc)}
+            self._record_cycle(rec, res)
             if res.get("verdict") == DOWN:
                 # unreachable from every region: a server/network fault, not an Iran block
                 if self.panel:
@@ -2521,46 +2681,64 @@ class Agent:
                     continue
                 self._diagnose_down(pend, rec)      # ssh mode: collect facts while the IP is up
                 break
-        if self.panel and rec["cycles"] and all(c["verdict"] == DOWN for c in rec["cycles"]):
+        if self.panel and rec["cycles"] and all(c["verdict"] == DOWN for c in rec["cycles"]) \
+                and cfg["DOWN_PING_CHECK"]:
             self._diagnose_down(pend, rec)
 
-    def _wait_ready(self, ip: str, rec: Dict[str, Any]) -> bool:
-        """Panel mode: the panel needs a variable time to configure a new IP, and an IP tested
-        before it is up looks DOWN everywhere. Ask Iran first; if no Iranian node reaches it, ask
-        a few nodes outside Iran. Return as soon as either side reaches it (the real test then
-        tells GOOD from BAD), or after READY_WAIT_SEC."""
+    @staticmethod
+    def _record_cycle(rec: Dict[str, Any], res: Dict[str, Any]) -> None:
+        rec["cycles"].append({k: res.get(k) for k in ("verdict", "why", "ok", "fail", "unknown",
+                                                     "control_ok", "outside_ok", "outside_fail",
+                                                     "ok_ratio", "link") if k in res})
+        tot = rec.setdefault("regions", {})
+        for region, d in (res.get("by_region") or {}).items():
+            t = tot.setdefault(region, {"ok": 0, "fail": 0, "unknown": 0})
+            for k in ("ok", "fail", "unknown"):
+                t[k] += int(d.get(k) or 0)
+        if res.get("link"):
+            rec["links"].append(res["link"])
+
+    def _wait_ready(self, ip: str, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Panel mode: the panel needs a variable time to configure a new IP, and an IP checked
+        before it is up looks DOWN everywhere. Check it (Iran and outside Iran, one request) every
+        CHECK_SPACING_SEC until some node answers; that check is returned and counts as check 1.
+        Nobody answers within READY_WAIT_SEC: the last check is returned and rec["ready"] is
+        False (the IP is DOWN). READY_WAIT_SEC 0, or check-host never answering: None."""
         cfg = self.cfg
         wait = float(cfg["READY_WAIT_SEC"])
         if wait <= 0:
-            return True
+            return None
         spacing = float(cfg["CHECK_SPACING_SEC"])
         start, tries = time.time(), max(1, int(wait // max(spacing, 1.0)) + 1)
-        self.log.say("  waiting until %s answers (from Iran first, then from outside Iran; up to %ds) ..."
-                     % (ip, int(wait)))
+        last: Optional[Dict[str, Any]] = None
         for n in range(tries):
-            for side in ("iran", "outside"):
-                if rec.get("ready_probes"):          # two requests about one IP stay CHECK_SPACING_SEC apart
-                    nap(self.ch.last_own_submit + spacing - time.time())
-                self.guard_beat()
-                rec["ready_probes"] = rec.get("ready_probes", 0) + 1
-                try:
-                    r = self.reach.ready_probe(ip, side)
-                except InconclusiveError as exc:
-                    self.log.warning("ready_probe_failed", ip=ip, side=side, error=str(exc))
-                    continue
-                if r["ok"]:
-                    rec.update(ready=True, ready_from=side, ready_after_sec=int(time.time() - start))
-                    self.log.say("  %s answers %s (%d/%d nodes) after %ds; testing it now"
-                                 % (ip, "from Iran" if side == "iran" else "from outside Iran only",
-                                    r["ok"], r["ok"] + r["fail"], rec["ready_after_sec"]))
-                    return True
+            if rec.get("ready_probes"):              # two requests about one IP stay CHECK_SPACING_SEC apart
+                nap(self.ch.last_own_submit + spacing - time.time())
+            self.guard_beat()
+            rec["ready_probes"] = rec.get("ready_probes", 0) + 1
+            try:
+                res = self.reach.cycle(ip, "test-ip" if n == 0 else "ready")
+            except InconclusiveError as exc:
+                self.log.warning("ready_check_failed", ip=ip, error=str(exc))
+                continue
+            last = res
+            if int(res.get("ok") or 0) + int(res.get("outside_ok") or 0) > 0:
+                rec.update(ready=True, ready_from="iran" if res.get("ok") else "outside",
+                           ready_after_sec=int(time.time() - start))
+                if n:
+                    self.log.say("  %s answers after %ds; that check counts as check 1"
+                                 % (ip, rec["ready_after_sec"]))
+                return res
             if time.time() - start >= wait or n + 1 >= tries:
                 break
-            self.log.say("  %s does not answer from Iran or from outside Iran yet; trying again ..." % ip)
+            self.log.say("  %s does not answer from anywhere yet (the panel may still be setting it up); "
+                         "checking again in %ds ..." % (ip, int(spacing)))
+        if last is None:
+            return None
         rec.update(ready=False, ready_after_sec=int(time.time() - start))
         self.log.warning("not_ready", ip=ip, waited_sec=rec["ready_after_sec"])
-        self.log.say("  %s did not answer from anywhere within %ds; testing it anyway" % (ip, int(wait)))
-        return False
+        self.log.say("  %s did not answer from anywhere within %ds: DOWN" % (ip, int(wait)))
+        return last
 
     def _mgmt_back(self) -> bool:
         """Panel mode: after a release the panel restores the management route. Wait for
@@ -2664,13 +2842,10 @@ class Agent:
     def test(self, rounds: int, summary: bool = True) -> int:
         """Run `rounds` rounds on this server. summary=False (parallel run): the caller prints
         one combined summary for all servers."""
-        self.last_rows: List[Dict[str, Any]] = []
+        self.last_rows = []
         _TL.stopping = False
         self._require_init()
         self.api.server_id = self.cfg["SERVER_ID"]
-        if self.state.pending:
-            raise AgentError("a previous allocation is still pending (%s); run `%s cleanup --yes` first"
-                             % (self.state.pending.get("ip") or "unknown IP", PROJECT))
         run_id = time.strftime("%Y%m%d-%H%M%S-") + _uuid.uuid4().hex[:4]
         self.state.data["runs"] = int(self.state.data.get("runs") or 0) + 1
         self.state.save()
@@ -2689,6 +2864,9 @@ class Agent:
         out = self.last_rows
         rc = 0
         try:
+            if self.state.pending or self.state.releasing:
+                with shielded():
+                    self._resume_leftovers()       # IPs left by an interrupted run: remove them
             self.protect_mgmt()
             for n in range(1, rounds + 1):
                 slot = IP_BUDGET.take() if IP_BUDGET is not None else None
@@ -2704,7 +2882,6 @@ class Agent:
                 self.guard_beat()
                 rec = self.one_round(run_id, n, seen)
                 seen.add(rec["ip"])
-                out.append(rec)
         except AbortRun as exc:
             self.log.error("run_aborted", reason=str(exc))
             rc = 2
@@ -2723,22 +2900,31 @@ class Agent:
                         pend.update(ip=found["ip"], port_id=found["port_id"], mac=found["mac"])
                         self.state.save()
             if pend and pend.get("port_id"):
-                self.log.say("\nstopping: releasing the in-flight test IP %s ..." % pend.get("ip"))
+                self.log.say("\nstopping: removing the in-flight test IP %s ..." % pend.get("ip"))
                 with contextlib.suppress(AgentError):
-                    if self.release(pend):
-                        self.state.data["pending"] = None
-                        self.state.save()
+                    self.request_release(pend)
+                    self._release_in_background(pend, None)
             rc = 4
         finally:
             self.unprotect_mgmt()
+            try:
+                self._wait_background_releases()
+            except KeyboardInterrupt:
+                self.log.say("\nnot waiting any longer. The removal requests were sent and ArvanCloud "
+                             "finishes them; the next run (or `%s cleanup --yes`) confirms them." % PROJECT)
+                rc = 4
+        if (self.panel and out and not self.release_failed and not self.state.releasing
+                and not self._releases_in_flight()):
+            self._mgmt_back()
         if summary:
             print("\n" + run_report(out))
             save_state_file()
-            if self.state.pending:
-                print("\n!! an allocation is still pending: run `%s cleanup --yes`" % PROJECT)
+            if self.state.pending or self.state.releasing:
+                print("\n!! a test IP is still attached or not confirmed removed: run `%s cleanup --yes`"
+                      % PROJECT)
             print("results: %s  (table: `%s state`, file: %s)"
                   % (os.path.join(HOME_DIR, "results.csv"), PROJECT, os.path.join(HOME_DIR, "state.txt")))
-        if self.state.pending:
+        if self.state.pending or self.state.releasing:
             rc = rc or 2
         return rc
 
@@ -2762,9 +2948,13 @@ class Agent:
         if self.panel:
             print("  2. wait for the new port in GET /networks, then %ss for the panel to configure it "
                   "on the VM (no ssh; management is unusable until step 4)" % self.cfg["NEW_IP_SETTLE_SEC"])
+            if self.cfg["OVERLAP_RELEASE"]:
+                print("     (step 4 is confirmed in the background: the next IP starts while ArvanCloud "
+                      "removes this one, up to %s public IPs on the server)" % self.cfg["MAX_PUBLIC_IPS_PER_SERVER"])
             if float(self.cfg["READY_WAIT_SEC"]) > 0:
-                print("     then wait up to %ss until <NEW_IP> answers: check-host from Iran first, "
-                      "then from outside Iran" % self.cfg["READY_WAIT_SEC"])
+                print("     then check it every %ss (Iran and outside Iran at once) until a node answers, "
+                      "up to %ss; that check counts as check 1"
+                      % (self.cfg["CHECK_SPACING_SEC"], self.cfg["READY_WAIT_SEC"]))
         else:
             print("  2. wait for the new port in GET /networks + its NIC (MAC) in the VM, then as root:")
             print("     " + TESTIP_UP_SH.strip().replace("\n", "\n     "))
@@ -2779,34 +2969,24 @@ class Agent:
 
     # ---------------------------------------------------------------- cleanup --
     def cleanup(self) -> int:
+        """Remove every test IP an interrupted run left behind, and wait until it is confirmed."""
         self._require_init()
         self.api.server_id = self.cfg["SERVER_ID"]
-        pend = self.state.pending
-        if not pend:
+        if not (self.state.pending or self.state.releasing):
             print("nothing pending")
             return 0
-        if not pend.get("port_id"):
-            found = self._find_new_port(pend.get("ports_before") or [])
-            if not found:
-                print("no port was created by the pending allocation; clearing it")
-                self.state.data["pending"] = None
-                self.state.save()
+        with shielded():
+            n = self._resume_leftovers()
+            if not n:
+                print("nothing was left attached")
                 return 0
-            pend.update(ip=found["ip"], port_id=found["port_id"], mac=found["mac"])
-            self.state.save()
-        print("releasing %s (port %s) ..." % (pend["ip"], pend["port_id"]))
-        if self.release(pend):
-            append_result({"server": self.cfg["MANAGEMENT_IP"], "run_id": pend.get("run_id"), "round": pend.get("round"), "ip": pend["ip"],
-                           "port_id": pend["port_id"], "finished_at": iso(), "verdict": "ERROR",
-                           "released": True, "error": "released by cleanup"})
-            self.state.data["pending"] = None
-            self.state.save()
-            self.unprotect_mgmt()
-            print("released")
-            return 0
-        print("NOT released yet; check the panel and re-run cleanup")
-        return 2
-
+            self._wait_background_releases()
+        self.unprotect_mgmt()
+        if self.release_failed:
+            print("NOT confirmed yet: %s; check the panel and re-run cleanup" % ", ".join(self.release_failed))
+            return 2
+        print("released")
+        return 0
 
 REGION_ORDER = [("iran", "IR"), ("europe", "EU"), ("usa", "US"), ("asia", "ASIA"), ("other", "OTHER")]
 
@@ -3013,7 +3193,8 @@ def run_parallel(cfgs: List[Dict[str, Any]]) -> int:
     rows.sort(key=lambda r: (r.get("finished_at") or "", r.get("server") or ""))
     print("\n" + run_report(rows))
     save_state_file()
-    pending = [ag.cfg["MANAGEMENT_IP"] for ag in agents if State(ag.cfg["MANAGEMENT_IP"]).pending]
+    pending = [ag.cfg["MANAGEMENT_IP"] for ag in agents
+               if State(ag.cfg["MANAGEMENT_IP"]).pending or State(ag.cfg["MANAGEMENT_IP"]).releasing]
     if pending:
         print("\n!! an allocation is still pending on %s: run `%s cleanup --yes`" % (", ".join(pending), PROJECT))
     print("results: %s  (table: `%s state`, file: %s)"
@@ -3140,6 +3321,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "MANAGEMENT_GATEWAY", "SSH_USER", "ROUNDS", "CHECKS_PER_IP", "CHECK_TYPE",
                     "CHECK_PORT")}), indent=2))
                 print("pending:", json.dumps(st.pending) if st.pending else "none")
+                if st.releasing:
+                    print("being removed:", ", ".join(str((e.get("pend") or {}).get("ip")) for e in st.releasing))
             return 0
         if a.cmd == "cleanup" and not a.yes:
             print("cleanup changes the server(s): re-run with --yes")
@@ -3194,7 +3377,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         r = agent.test(int(c["ROUNDS"]), summary=not combined)
                     finally:
                         run_rows += getattr(agent, "last_rows", [])
-                    if r == 4 or State(c["MANAGEMENT_IP"]).pending:
+                    left = State(c["MANAGEMENT_IP"])
+                    if r == 4 or left.pending or left.releasing:
                         rc = max(rc, r or 2)
                         print("stopping: not continuing with the other servers")
                         break
@@ -3205,7 +3389,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if combined:
             print("\n" + run_report(run_rows))
             save_state_file()
-            pending = [c["MANAGEMENT_IP"] for c in cfgs if State(c["MANAGEMENT_IP"]).pending]
+            pending = [c["MANAGEMENT_IP"] for c in cfgs
+                       if State(c["MANAGEMENT_IP"]).pending or State(c["MANAGEMENT_IP"]).releasing]
             if pending:
                 print("\n!! an allocation is still pending on %s: run `%s cleanup --yes`"
                       % (", ".join(pending), PROJECT))
