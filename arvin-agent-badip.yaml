@@ -21,6 +21,11 @@
 #                  ir-southwest1-a = qeysar, ir-thr-si1 = simin, ir-tbz-sh1 = shahriar)
 #   server_id      the UUID in the panel URL: .../servers/<server_id>/details
 #                  (optional: leave it "" and `init` finds the server by its IP)
+#   dns_record     optional, e.g. bamdad.example.com (a domain in the panel's CDN section, same
+#                  API key). When set, every new IP is KEPT and this A record is pointed at it; the
+#                  IP kept by the round before is then removed. The last IP stays attached and in
+#                  the record (`cleanup --yes --release-kept` points it back at management_ip).
+#                  Empty: each IP is tested and released, as before.
 #
 # A block with management_ip "" is skipped, so fill in only the servers you have.
 # Run `init` after filling in a block.
@@ -28,22 +33,27 @@
 management_ip: ""
 region: ir-thr-ba1
 server_id: ""
+dns_record: ""
 
 management_ip: ""
 region: ir-thr-fr1
 server_id: ""
+dns_record: ""
 
 management_ip: ""
 region: ir-southwest1-a
 server_id: ""
+dns_record: ""
 
 management_ip: ""
 region: ir-thr-si1
 server_id: ""
+dns_record: ""
 
 management_ip: ""
 region: ir-tbz-sh1
 server_id: ""
+dns_record: ""
 
 # How a new IP gets configured on the server:
 #   panel = ArvanCloud does it (default). No SSH is used; only the API key is needed.
