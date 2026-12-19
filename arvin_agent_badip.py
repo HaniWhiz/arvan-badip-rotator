@@ -253,6 +253,18 @@ DEFAULTS: Dict[str, Any] = {
     # no new IP is taken while it fails, and an IP being tested stays attached and is tested
     # once it answers. Tried again after CHECKHOST_DOWN_RETRY_SEC, doubling up to
     # CHECKHOST_DOWN_RETRY_MAX_SEC; after CHECKHOST_DOWN_MAX_WAIT_SEC the run stops.
+    # Who checks a new IP:
+    #   globalping  Iran = this computer (ping + TCP from your own Iranian line; NOT through a VPN),
+    #               outside Iran = Globalping probes (api.globalping.io, free, no account needed;
+    #               GLOBALPING_TOKEN, a free globalping.io token, raises the hourly limit)
+    #   checkhost   check-host.net nodes in Iran and outside (the old way)
+    "CHECKER": "globalping",
+    "GLOBALPING_BASE": "https://api.globalping.io/v1",
+    "GLOBALPING_TOKEN": "",
+    "GLOBALPING_PER_REGION": 2,       # probes per region outside Iran in each check
+    "GLOBALPING_TYPES": "tcp",        # outside checks: tcp (port CHECK_PORT), ping, or ping+tcp
+    "GLOBALPING_RESULT_WAIT_SEC": 30,
+    "LOCAL_PING_COUNT": 3,
     "CHECKHOST_DOWN_RETRY_SEC": 30,
     "CHECKHOST_DOWN_RETRY_MAX_SEC": 120,
     "CHECKHOST_DOWN_MAX_WAIT_SEC": 1800,
@@ -1468,7 +1480,8 @@ class CheckHost:
     # all servers are paced together (one per CHECKHOST_MIN_SPACING_SEC).
     last_submit = 0.0
     spacing: Optional[float] = None    # current pacing; starts at CHECKHOST_MIN_SPACING_SEC
-    down_since: Optional[float] = None  # check-host.net has been failing since (all servers)
+    down_since: Optional[float] = None  # the checker has been failing since (all servers)
+    NAME, SITE = "check-host.net", "https://check-host.net"
     _lock = threading.Lock()
     PREFERRED_CONTROL_COUNTRIES = ("de", "nl", "fi", "fr", "se", "gb", "pl", "ch", "at", "cz")
 
@@ -1652,13 +1665,13 @@ class CheckHost:
         if self._retry is None:                             # the start of an outage, for this server
             self._retry = float(cfg["CHECKHOST_DOWN_RETRY_SEC"])
             self.log.warning("checkhost_down", error=str(exc), why=self._diagnose(host),
-                             note="this is check-host.net failing, not the IP; " + note)
+                             note="this is %s failing, not the IP; %s" % (self.NAME, note))
         if down >= limit:
-            raise AbortRun("check-host.net has not worked for %d min (last answer: %s); stopped so that no "
-                           "more IPs are used. Run again once https://check-host.net works" % (down // 60, exc))
+            raise AbortRun("%s has not worked for %d min (last answer: %s); stopped so that no more IPs "
+                           "are used. Run again once %s works" % (self.NAME, down // 60, exc, self.SITE))
         wait = max(1.0, min(self._retry, limit - down))
-        self.log.say("  check-host.net has been failing for %s (%s); trying again in %ds (gives up after "
-                     "%d min) ..." % ("%dm%02ds" % divmod(int(down), 60) if down >= 60 else "%ds" % down,
+        self.log.say("  %s has been failing for %s (%s); trying again in %ds (gives up after "
+                     "%d min) ..." % (self.NAME, "%dm%02ds" % divmod(int(down), 60) if down >= 60 else "%ds" % down,
                                       exc, int(wait), int(limit) // 60))
         nap(wait)
         self.waited += wait
@@ -1670,7 +1683,8 @@ class CheckHost:
             since, CheckHost.down_since = CheckHost.down_since, None
         if self._retry is not None:
             self._retry = None
-            self.log.info("checkhost_back", down_for_sec=int(time.time() - since) if since else 0)
+            self.log.info("checkhost_back", checker=self.NAME,
+                          down_for_sec=int(time.time() - since) if since else 0)
 
 
 class Reachability:
@@ -1796,6 +1810,226 @@ class Reachability:
                                        % (len(ok), len(ok) + len(fail)))
         return finish(BLOCKED, "%d/%d Iranian nodes failed while %d node(s) outside Iran reached it "
                                "(blocked in Iran)" % (len(fail), len(ok) + len(fail), ctl_ok))
+
+
+CONTINENT_OF = {c: "EU" for c in "de nl fr gb se fi pl ch at cz es it ro be dk no ie pt hu bg gr ua lt lv ee".split()}
+CONTINENT_OF.update({c: "AS" for c in "sg jp hk in kr tw id my th vn ae tr il sa kz pk ph".split()})
+CONTINENT_OF.update({"us": "NA", "ca": "NA", "mx": "NA", "br": "SA", "ar": "SA", "cl": "SA",
+                     "za": "AF", "ng": "AF", "ke": "AF", "eg": "AF", "au": "OC", "nz": "OC"})
+
+
+class Globalping(CheckHost):
+    """Outside-Iran checks through the Globalping API (probes run by volunteers worldwide).
+    Same outage handling as CheckHost: HTTP 5xx / no answer -> wait, the IP stays attached."""
+    NAME, SITE = "Globalping", "https://api.globalping.io"
+    _post_lock = threading.Lock()
+    last_post = 0.0
+
+    def __init__(self, cfg: Dict[str, Any], http: Http, log: EventLog):
+        super().__init__(cfg, Http(cfg, log), log)      # own Http: its POSTs are not cloud changes
+        self.base = str(cfg["GLOBALPING_BASE"]).rstrip("/")
+        tok = str(cfg.get("GLOBALPING_TOKEN") or os.environ.get("GLOBALPING_TOKEN") or "").strip()
+        self.headers = {"Authorization": "Bearer " + tok} if tok else {}
+
+    def probe_nodes(self) -> List[str]:
+        return ["this computer"]
+
+    def _diagnose(self, host: str) -> str:
+        return "the Globalping API does not answer, or answers with an error"
+
+    def _req(self, method: str, url: str, body: Any = None) -> HttpResponse:
+        try:
+            return self.http.request(method, url, headers=self.headers, json_body=body,
+                                     idempotent=True, retries=0)
+        except TransientError as exc:
+            raise CheckHostDown(_net_error(exc))
+
+    def locations(self, by_cc: bool = True) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+        """Globalping locations for the regions outside Iran, and country/continent -> region."""
+        per, locs, region_of = int(self.cfg["GLOBALPING_PER_REGION"]), [], {}
+        for name, codes in (self.cfg.get("PROBE_REGIONS") or {}).items():
+            codes = [c.lower() for c in codes if c.lower() != "ir"]
+            if name == "iran" or not codes:
+                continue
+            if by_cc and len(codes) == 1:
+                locs.append({"country": codes[0].upper(), "limit": per})
+                region_of[codes[0].upper()] = name
+            else:
+                conts = sorted({CONTINENT_OF.get(c, "") for c in codes} - {""})
+                for ct in conts[:1]:
+                    locs.append({"continent": ct, "limit": per})
+                    region_of[ct] = name
+                for c in codes:
+                    region_of.setdefault(c.upper(), name)
+        return locs, region_of
+
+    def measure(self, kind: str, ip: str, locs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], str]:
+        """One measurement (kind ping or tcp) -> (results, link). Waits out outages and limits."""
+        opts: Dict[str, Any] = {"packets": 3}
+        if kind == "tcp":
+            opts.update(protocol="TCP", port=int(self.cfg["CHECK_PORT"]))
+        body = {"type": "ping", "target": ip, "locations": locs, "measurementOptions": opts}
+        while True:
+            t0 = time.time()
+            try:
+                with Globalping._post_lock:                 # servers take turns, 2 s apart
+                    nap(Globalping.last_post + 2.0 - time.time())
+                    Globalping.last_post = self.last_own_submit = time.time()
+                    resp = self._req("POST", self.base + "/measurements", body)
+                if resp.status == 429:
+                    reset = str((resp.headers or {}).get("x-ratelimit-reset") or "60")
+                    wait = min(3600.0, max(10.0, float(reset) if reset.isdigit() else 60.0))
+                    self.log.warning("globalping_limit", wait_sec=int(wait),
+                                     note="the free hourly limit is used up; set globalping_token "
+                                          "(free at globalping.io) for a higher one")
+                    nap(wait)
+                    self.waited += wait
+                    continue
+                j = resp.json
+                if resp.status == 422 and isinstance(j, dict) and "no_probes" in json.dumps(j) \
+                        and any("country" in x for x in locs):
+                    locs = body["locations"] = self.locations(by_cc=False)[0]   # no probe in a country
+                    continue
+                if resp.status >= 500 or not isinstance(j, dict):
+                    raise CheckHostDown(_answer_text(resp))
+                if resp.status not in (200, 201, 202) or not j.get("id"):
+                    raise InconclusiveError("Globalping refused the check: HTTP %s %s"
+                                            % (resp.status, json.dumps(j)[:200]))
+                mid = str(j["id"])
+                link = "%s/measurements/%s" % (self.base, mid)
+                deadline = time.time() + float(self.cfg["GLOBALPING_RESULT_WAIT_SEC"])
+                res: Dict[str, Any] = {}
+                while True:
+                    nap(1.0)
+                    r = self._req("GET", link)
+                    if r.status == 200 and isinstance(r.json, dict):
+                        res = r.json
+                        if res.get("status") != "in-progress":
+                            break
+                    if time.time() >= deadline:
+                        break
+                self._back()
+                return list(res.get("results") or []), link
+            except CheckHostDown as exc:
+                self.waited += time.time() - t0
+                self._wait_out(exc, ip, "the IP stays attached and is checked as soon as Globalping answers")
+
+    def ensure_up(self, ctype: str, host: str, nodes: List[str], note: str) -> None:
+        while True:
+            t0 = time.time()
+            try:
+                r = self._req("GET", self.base + "/probes")
+                if r.status >= 500 or not isinstance(r.json, list):
+                    raise CheckHostDown(_answer_text(r))
+                self._back()
+                return
+            except CheckHostDown as exc:
+                self.waited += time.time() - t0
+                self._wait_out(exc, host, note)
+
+
+def probe_result_ok(item: Dict[str, Any]) -> str:
+    """One Globalping probe result -> ok / fail / unknown."""
+    r = item.get("result") or {}
+    if r.get("status") not in ("finished", "failed"):
+        return "unknown"
+    rcv = (r.get("stats") or {}).get("rcv")
+    if isinstance(rcv, (int, float)):
+        return "ok" if rcv > 0 else "fail"
+    return "fail" if r.get("status") == "failed" else "unknown"
+
+
+def local_reach(ip: str, port: int, kinds: List[str], count: int = 3) -> Tuple[str, str]:
+    """From this computer: ping and/or a TCP connect. Only a completed connection counts: a
+    refusal may be a reset injected by a filter on the way. -> (ok|fail, detail)"""
+    parts = []
+    if "ping" in kinds:
+        if IS_WINDOWS:
+            cmd = ["ping", "-n", str(count), "-w", "2000", ip]
+        elif sys.platform == "darwin":
+            cmd = ["ping", "-c", str(count), "-t", str(count * 2 + 2), ip]
+        else:
+            cmd = ["ping", "-c", str(count), "-w", str(count * 2 + 2), ip]
+        try:
+            ok = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=count * 3 + 5).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        parts.append(("ping", ok))
+    if "tcp" in kinds:
+        try:
+            with socket.create_connection((ip, port), timeout=5):
+                ok = True
+        except OSError:
+            ok = False
+        parts.append(("tcp %d" % port, ok))
+    good = any(ok for _k, ok in parts)
+    return ("ok" if good else "fail"), ", ".join("%s %s" % (k, "ok" if ok else "no answer") for k, ok in parts)
+
+
+class GlobalpingReach(Reachability):
+    """Iran = this computer; outside Iran = Globalping probes. Same result format and verdicts."""
+
+    def preflight(self, ip: str) -> None:
+        self.ch.ensure_up("ping", ip, [], "no new IP is taken until it answers again")
+
+    def cycle(self, ip: str, purpose: str) -> Dict[str, Any]:
+        cfg = self.cfg
+        local_kinds = check_types(cfg)
+        lv, ld = local_reach(ip, int(cfg["CHECK_PORT"]), local_kinds, int(cfg["LOCAL_PING_COUNT"]))
+        kinds = [t for t in re.split(r"[+,\s]+", str(cfg["GLOBALPING_TYPES"]).lower()) if t in ("ping", "tcp")] \
+            or ["tcp"]
+        locs, region_of = self.ch.locations()
+        nodes: Dict[str, Dict[str, Any]] = {"this computer": {"v": lv, "d": ld, "probe": True, "region": "iran"}}
+        links = []
+        per_region: Dict[str, Dict[str, int]] = {}
+        for kind in kinds:
+            results, link = self.ch.measure(kind, ip, locs)
+            links.append(link)
+            counts: Dict[str, Dict[str, int]] = {}
+            for i, item in enumerate(results):
+                pr = item.get("probe") or {}
+                reg = region_of.get(str(pr.get("country") or "").upper()) or \
+                    region_of.get(str(pr.get("continent") or "").upper()) or "other"
+                v = probe_result_ok(item)
+                key = "%s %s/%s#%d" % (kind, pr.get("country"), pr.get("city"), i)
+                nodes[key] = {"v": v, "d": "AS%s %s" % (pr.get("asn"), pr.get("network") or ""),
+                              "probe": False, "region": reg}
+                c = counts.setdefault(reg, {"ok": 0, "fail": 0, "unknown": 0})
+                c[v] += 1
+            for reg, c in counts.items():                   # a region: the best of the check types
+                b = per_region.setdefault(reg, {"ok": 0, "fail": 0, "unknown": 0})
+                if (c["ok"], c["ok"] + c["fail"]) > (b["ok"], b["ok"] + b["fail"]):
+                    per_region[reg] = c
+        by_region = dict(per_region)
+        by_region["iran"] = {"ok": int(lv == "ok"), "fail": int(lv != "ok"), "unknown": 0}
+        out_ok = sum(c["ok"] for c in per_region.values())
+        out_concl = sum(c["ok"] + c["fail"] for c in per_region.values())
+        need = int(cfg["OUTSIDE_MIN_OK"])
+        iran_ok = lv == "ok"
+        if iran_ok:
+            if need <= 0 or out_ok >= need:
+                verdict, why = REACHABLE, "reached from this computer in Iran (%s) and %d/%d probes outside Iran" % (ld, out_ok, out_concl)
+            elif out_concl == 0:
+                verdict, why = INCONCLUSIVE, "reached from Iran (%s), but no probe outside Iran gave an answer" % ld
+            else:
+                verdict, why = IRAN_ONLY, "reached from Iran (%s), but by %d of %d probes outside Iran (Iran-only IP)" % (ld, out_ok, out_concl)
+        elif out_ok > 0:
+            verdict, why = BLOCKED, "no answer from this computer in Iran (%s) while %d/%d probes outside Iran reached it (blocked in Iran)" % (ld, out_ok, out_concl)
+        elif out_concl:
+            verdict, why = DOWN, "unreachable from Iran (%s) and from %d probes outside Iran" % (ld, out_concl)
+        else:
+            verdict, why = INCONCLUSIVE, "no answer from Iran (%s) and no probe outside Iran gave an answer" % ld
+        res: Dict[str, Any] = {"purpose": purpose, "ip": ip, "type": "+".join(kinds), "target": ip,
+                               "link": " ".join(links), "ok": int(iran_ok), "fail": int(not iran_ok), "unknown": 0,
+                               "control_ok": out_ok, "outside_ok": out_ok, "outside_fail": out_concl - out_ok,
+                               "nodes": nodes, "by_region": by_region, "verdict": verdict, "why": why,
+                               "ok_ratio": 1.0 if iran_ok else 0.0}
+        self.log.check(res)
+        self.log.event("info" if verdict == REACHABLE else "warning", "reachability_cycle",
+                       purpose=purpose, ip=ip, verdict=verdict, iran=ld,
+                       outside="%d/%d" % (out_ok, out_concl), why=why)
+        return res
 
 
 CHECK_LETTER = {REACHABLE: "R", IRAN_ONLY: "I", BLOCKED: "B", DOWN: "D", INCONCLUSIVE: "?"}
@@ -2333,8 +2567,15 @@ class Agent:
         self.key_source = src
         self.api = ArvanAPI(cfg, self.http, key)
         self.ssh = Ssh(cfg, log)
-        self.ch = CheckHost(cfg, self.http, log)
-        self.reach = Reachability(cfg, self.ch, log)
+        checker = str(cfg.get("CHECKER") or "globalping").strip().lower()
+        if checker not in ("globalping", "checkhost"):
+            raise AgentError("checker must be globalping or checkhost, not %r" % checker)
+        if checker == "globalping":
+            self.ch = Globalping(cfg, self.http, log)
+            self.reach: Reachability = GlobalpingReach(cfg, self.ch, log)
+        else:
+            self.ch = CheckHost(cfg, self.http, log)
+            self.reach = Reachability(cfg, self.ch, log)
         self.state = State(cfg["MANAGEMENT_IP"])
         if cfg["VM_CONFIG_MODE"] not in ("panel", "ssh"):
             raise AgentError("vm_config_mode must be panel or ssh")
@@ -2550,6 +2791,14 @@ class Agent:
             row(True, "vm config mode", "panel: ArvanCloud configures new IPs on the VM, no ssh is used")
         else:
             self._preflight_ssh(row)
+        if isinstance(self.ch, Globalping):
+            try:
+                self.ch.ensure_up("ping", cfg["MANAGEMENT_IP"], [], "")
+                row(True, "globalping", "API answers; Iran is checked from this computer (no VPN!)")
+            except AgentError as exc:
+                row(False, "globalping", str(exc))
+            print("\n%s" % ("all required checks passed" if not bad else "%d check(s) FAILED" % bad))
+            return 0 if not bad else 1
         try:
             probes = self.ch.probe_nodes()
             row(len(probes) >= int(cfg["MIN_CONCLUSIVE_NODES"]), "check-host iran nodes",

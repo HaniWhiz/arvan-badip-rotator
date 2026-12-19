@@ -18,6 +18,7 @@ import arvin_agent_badip as m  # noqa: E402
 
 m.time.sleep = lambda s: None
 m.DEFAULTS["VM_CONFIG_MODE"] = "ssh"          # the ssh-mode tests come first; panel mode is last
+m.DEFAULTS["CHECKER"] = "checkhost"           # most sections fake check-host; Globalping is tested last
 
 
 def _no_conn(*a, **k):
@@ -1558,3 +1559,75 @@ m.Reachability.preflight = lambda self, ip: None
 m.Reachability.cycle = lambda self, ip, purpose: dict(good)
 m.CheckHost.down_since = None
 print("CHECK-HOST OUTAGE OK")
+
+# ---- checker: globalping (Iran = this computer, outside Iran = Globalping probes) -------------------
+m.DEFAULTS["CHECKER"] = "globalping"
+gp = {"posts": [], "down": 0, "no_probes_cc": False, "rcv": 3, "limit": 0}
+base_req_gp = m.Http.request
+
+
+def gp_http(self, method, url, headers=None, json_body=None, idempotent=None, retries=None, timeout=None,
+            raw_body=None):
+    if url.startswith("https://api.globalping.io/v1/"):
+        if gp["down"] > 0:
+            gp["down"] -= 1
+            return m.HttpResponse(502, {}, PAGE_500, url)
+        if url.endswith("/probes"):
+            return m.HttpResponse(200, {}, b"[]", url)
+        if method == "POST":
+            gp["posts"].append(json_body)
+            if gp["limit"]:
+                gp["limit"] -= 1
+                return m.HttpResponse(429, {"x-ratelimit-reset": "30"}, b'{"error":{"type":"too_many_requests"}}', url)
+            if gp["no_probes_cc"] and any("country" in x for x in json_body["locations"]):
+                return m.HttpResponse(422, {}, b'{"error":{"type":"no_probes_found"}}', url)
+            return m.HttpResponse(202, {}, b'{"id":"M1","probesCount":4}', url)
+        res = [{"probe": {"country": "DE", "continent": "EU", "city": "Berlin", "asn": 1, "network": "n"},
+                "result": {"status": "finished", "stats": {"total": 3, "rcv": gp["rcv"]}}},
+               {"probe": {"country": "US", "continent": "NA", "city": "NYC", "asn": 2, "network": "n"},
+                "result": {"status": "finished", "stats": {"total": 3, "rcv": gp["rcv"]}}}]
+        return m.HttpResponse(200, {}, json.dumps({"status": "finished", "results": res}).encode(), url)
+    return base_req_gp(self, method, url, headers, json_body, idempotent, retries, timeout, raw_body)
+
+
+m.Http.request = gp_http
+local = {"v": ("ok", "ping ok, tcp 22 ok")}
+saved_local = m.local_reach
+m.local_reach = lambda ip, port, kinds, count=3: local["v"]
+cg = m.server_config(m.load_config({}, None), S1, 0, 1)
+cg["PROBE_REGIONS"] = {"iran": ["ir"], "europe": ["de", "nl"], "usa": ["us"]}
+lg2 = m.EventLog(cg, quiet=True)
+g = m.Globalping(cg, m.Http(cg, lg2), lg2)
+rg = m.GlobalpingReach(cg, g, lg2)
+locs, reg = g.locations()
+assert locs == [{"continent": "EU", "limit": 2}, {"country": "US", "limit": 2}], locs
+r = rg.cycle("5.5.5.5", "test")
+assert r["verdict"] == "REACHABLE" and r["outside_ok"] == 2 and r["by_region"]["usa"]["ok"] == 1, r
+body = gp["posts"][-1]
+assert body["measurementOptions"] == {"packets": 3, "protocol": "TCP", "port": 22} and body["target"] == "5.5.5.5"
+local["v"] = ("fail", "ping no answer")                       # outside reaches it, Iran does not
+assert rg.cycle("5.5.5.5", "t")["verdict"] == "BLOCKED"
+gp["rcv"] = 0
+assert rg.cycle("5.5.5.5", "t")["verdict"] == "DOWN"
+local["v"] = ("ok", "ping ok")
+assert rg.cycle("5.5.5.5", "t")["verdict"] == "IRAN_ONLY"
+gp["rcv"] = 3
+# no probe in a requested country: asked again by continent
+gp.update(no_probes_cc=True, posts=[])
+assert rg.cycle("5.5.5.5", "t")["verdict"] == "REACHABLE"
+assert all("continent" in x for x in gp["posts"][-1]["locations"]), gp["posts"]
+gp["no_probes_cc"] = False
+# hourly limit: waits for the reset, then goes on; an API outage (502): waits, same as check-host
+gp.update(limit=1, down=2)
+assert rg.cycle("5.5.5.5", "t")["verdict"] == "REACHABLE" and g.waited >= 30
+m.CheckHost.down_since = None
+# a whole panel run with the globalping checker
+C = yaml("management_ip: %s\n" % S1)
+nd = len(c1.detached)
+m.Reachability.cycle, m.Reachability.preflight = ORIG_CYCLE, ORIG_PREFLIGHT   # GlobalpingReach is real
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "2"]) == 0
+assert len(c1.detached) == nd + 2 and m.load_results()[-1]["verdict"] == "GOOD", m.load_results()[-1]
+m.Http.request, m.local_reach = base_req_gp, saved_local
+m.DEFAULTS["CHECKER"] = "checkhost"
+print("GLOBALPING OK")
