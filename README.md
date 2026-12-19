@@ -29,6 +29,29 @@ A test IP left behind by an interrupted run (Ctrl-C, a closed laptop) is removed
 
 Only the API key is needed. `ssh_user` and `ssh_key` are ignored.
 
+### Server-side ping test (`vm-agent`)
+
+`check-host` tests an IP from outside. To also test it **from the server itself**, install the VM agent once (over SSH to the management IP, with passwordless sudo):
+
+```sh
+python3 arvin_agent_badip.py vm-agent install
+```
+
+It is a small shell loop run by systemd (`arvin-ip-watch.service`). For every public IPv4 on the server except the management IP, it pings `1.1.1.1` and `8.8.8.8` **from that address** (`ping -I <ip>`) when the address appears, then every 30 s, and logs the result with the route it used to `/var/log/arvin-ip-watch.jsonl`. It needs no SSH while a test IP is attached, so it works in panel mode.
+
+At the end of each run the script reads that log over SSH (through the kept IP if there is one, since management is unusable then) and prints one line per test IP:
+
+```
+IP               STATE   ON VM        ping 1.1.1.1  ping 8.8.8.8  ROUTE
+37.32.9.252      GOOD    yes (eth1)   ok 4/4        ok 4/4        1.1.1.1 from 37.32.9.252 via 37.32.9.1 dev eth1
+188.121.100.94   DOWN    no           -             -             the panel never put this address on the VM
+```
+
+- `ON VM no`: the address never showed up on the server, so the panel did not configure it.
+- On the VM, but ping `FAIL`: the server can't send from that address, either because of routing on the VM or because of ArvanCloud's network.
+
+The table is also appended to `servers/<ip>/vm-checks.txt`. `vm-agent show` prints it for the latest tests, and `vm-agent remove` uninstalls the agent.
+
 ### DNS rotation (`dns_record`)
 
 Give a server block a `dns_record` (for example `bamdad.example.com`, a domain in the panel's CDN section; the same API key is used) and each round becomes:
