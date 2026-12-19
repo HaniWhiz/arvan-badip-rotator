@@ -621,7 +621,7 @@ up.update(after=10 ** 6, cycles=0)
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
 last = m.load_results()[-1]
 assert last["ready"] is False and last["verdict"] == "DOWN" and last["released"] is True, last
-assert up["cycles"] == 300 // 20 + 1 and len(last["cycles"]) == 1, (up, last)
+assert up["cycles"] == 120 // 20 + 1 and len(last["cycles"]) == 1, (up, last)
 # 5) ready_wait_sec: 0 turns the wait off: the checks run once each
 up.update(after=0, cycles=0)
 assert m.main(yaml("management_ip: %s\nready_wait_sec: 0\n" % S1) + ["test", "--yes", "--rounds", "1"]) == 0
@@ -1270,6 +1270,16 @@ assert len(c1.detached) == nd + 3
 with _ctx2.redirect_stdout(_io2.StringIO()):
     assert m.main(C + ["cleanup", "--yes"]) == 0
 assert m.State(S1).kept and len(c1.ports) == 2
+# a BAD IP is not put in the record: it is released and the record stays on the kept (GOOD) IP
+bad_cycle = dict(good, verdict="BLOCKED", ok=0, fail=5,
+                 by_region={"iran": {"ok": 0, "fail": 5, "unknown": 0}, "europe": {"ok": 3, "fail": 0, "unknown": 0}})
+m.Reachability.cycle = lambda self, ip, purpose: dict(bad_cycle)
+k_good, puts0, nd = m.State(S1).kept["ip"], len(dns["puts"]), len(c1.detached)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "2"]) == 0
+assert m.State(S1).kept["ip"] == k_good and len(dns["puts"]) == puts0 and len(c1.detached) == nd + 2
+assert m.ArvanAPI.dns_a_ips(dns["records"][0]) == [k_good] and len(c1.ports) == 2
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
 # the record cannot be updated: the round's IP is released as usual and the kept IP stays
 dns["fail"] = True
 k_before = m.State(S1).kept["ip"]
@@ -1305,3 +1315,57 @@ with _ctx2.redirect_stdout(_io2.StringIO()):
 assert len(dns["puts"]) == puts0 and not m.State(S1).kept and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
 m.Reachability.cycle = lambda self, ip, purpose: dict(good)
 print("DNS ROTATION OK")
+
+# ---- VM agent: installed over ssh; its log says what the server itself saw for each test IP ----------
+vm_calls, vm_log_lines = [], []
+saved_ssh_run = m.Ssh.run
+
+
+def vm_ssh_run(self, remote, stdin=None, check=True, timeout=60, multiplex=True):
+    vm_calls.append((self.host, remote, stdin))
+    out = ""
+    if remote.startswith("tail -n"):
+        out = "\n".join(vm_log_lines) + "\n"
+    elif stdin and "systemctl is-active" in stdin:
+        out = "active\n"
+    return subprocess.CompletedProcess(remote, 0, out, "")
+
+
+m.Ssh.run = vm_ssh_run
+C = yaml("management_ip: %s\n" % S1)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["vm-agent", "install"]) == 0
+inst = vm_calls[-1][2]
+assert "ping -n -c 2 -W 2 -I" in inst and 'MIP="%s"' % S1 in inst and "1.1.1.1 8.8.8.8" in inst
+assert "/etc/systemd/system/arvin-ip-watch.service" in inst and vm_calls[-1][0] == S1   # no kept IP: management
+assert m.State(S1).data["vm_agent"] is True
+# a run: the server saw the first IP and pinged out from it, but never had the second one
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
+now = int(m.time.time())
+orig_vm_log = m.Agent.vm_log
+
+
+def logged_vm_log(self):
+    ips = [r["ip"] for r in self.last_rows]
+    vm_log_lines[:] = [json.dumps({"t": now + 5, "ip": ips[0], "dev": "eth1", "1.1.1.1": "ok", "8.8.8.8": "ok",
+                                   "route": "1.1.1.1 from %s via x dev eth1" % ips[0]}),
+                       "not json", json.dumps({"t": now - 9999, "ip": ips[1], "dev": "eth1", "1.1.1.1": "ok"})]
+    return orig_vm_log(self)
+
+
+m.Agent.vm_log = logged_vm_log
+buf = _io2.StringIO()
+with _ctx2.redirect_stdout(buf):
+    assert m.main(C + ["test", "--yes", "--rounds", "2"]) == 0
+out = buf.getvalue()
+assert "server-side checks on %s" % S1 in out, out[-2000:]
+lines = [l for l in out.splitlines() if l.startswith("185.1.1.")]
+first, second = [l for l in lines if "yes (eth1)" in l], [l for l in lines if " no " in l]
+assert first and "ok 1/1" in first[0] and second and "never put this address" in second[0], lines
+assert os.path.isfile(os.path.join(m.server_dir(S1), "vm-checks.txt"))
+m.Agent.vm_log = orig_vm_log
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["vm-agent", "remove"]) == 0
+assert "disable --now arvin-ip-watch" in vm_calls[-1][2] and m.State(S1).data["vm_agent"] is False
+m.Ssh.run = saved_ssh_run
+print("VM AGENT OK")

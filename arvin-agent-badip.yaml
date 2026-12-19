@@ -26,6 +26,7 @@
 #                  IP kept by the round before is then removed. The last IP stays attached and in
 #                  the record (`cleanup --yes --release-kept` points it back at management_ip).
 #                  Empty: each IP is tested and released, as before.
+#                  Only a GOOD IP goes into the record (see dns_only_good below).
 #
 # A block with management_ip "" is skipped, so fill in only the servers you have.
 # Run `init` after filling in a block.
@@ -60,6 +61,10 @@ dns_record: ""
 #           The management IP is unusable while a test IP is attached.
 #   ssh   = this script configures the new network card over SSH.
 vm_config_mode: panel
+
+# DNS rotation (servers with a dns_record): true = only a GOOD IP is put in the record and kept;
+# a BAD/DOWN IP is released and the record stays on the working IP it had. false = every new IP.
+dns_only_good: true
 
 # SSH access to the VM(s). Only used when vm_config_mode is ssh. The same user and key are used for every server.
 ssh_user: hani
@@ -145,7 +150,7 @@ overlap_release: true
 # answers (the panel may still be setting it up), it is repeated every check_spacing_sec; the first
 # check that gets an answer counts as check 1. Nobody answers within ready_wait_sec: DOWN.
 new_ip_settle_sec: 20
-ready_wait_sec: 300
+ready_wait_sec: 120
 # check-host.net pacing (its limits are not documented):
 check_spacing_sec: 20             # between two checks of the SAME IP
 checkhost_min_spacing_sec: 15     # between any two requests, from ALL servers together

@@ -78,7 +78,14 @@ DEFAULTS: Dict[str, Any] = {
     # is KEPT, the record's A value is pointed at it, and the IP kept by the round before is
     # removed. The last IP of a run stays attached and in the record. Empty = test and release.
     "DNS_RECORD": "",
-    "DNS_TTL": 120,                   # used only when the A record has to be created
+    "DNS_TTL": 120,
+    # VM agent (`vm-agent install`): pings these from each test IP on the server itself
+    "VM_PING_TARGETS": ["1.1.1.1", "8.8.8.8"],
+    "VM_PING_EVERY_SEC": 30,
+    "VM_SHOW_LAST": 10,                   # used only when the A record has to be created
+    # true: only a GOOD IP goes into the record and is kept; any other IP is released and the
+    # record keeps pointing at the IP it had. false: every new IP goes into the record.
+    "DNS_ONLY_GOOD": True,
     "API_KEY_PREFIX": "Apikey ",
     "API_KEY": "",                    # the key itself OR the path of a file holding it
     "API_KEY_FILE": "",               # old name of API_KEY (value or path accepted)
@@ -124,7 +131,12 @@ DEFAULTS: Dict[str, Any] = {
     # an IP (from Iran and outside Iran at once) is repeated every CHECK_SPACING_SEC until some
     # node answers; that check then counts as check 1. An IP nobody answers within
     # READY_WAIT_SEC is recorded as DOWN (0 = no waiting: the checks run once).
-    "READY_WAIT_SEC": 300,
+    # In real runs a working IP answered the first check (about 45 s after it was added) and a
+    # dead one never answered in 5+ minutes, so 120 s is enough.
+    "READY_WAIT_SEC": 120,
+    # wait for Enter when an IP comes out DOWN, so it can be inspected in the panel's console
+    # before it is released (--pause-on-down; one server at a time)
+    "PAUSE_ON_DOWN": False,
     # panel mode: start the next test IP while ArvanCloud is still removing the previous one
     # (it can take minutes). The removal is confirmed in the background, and the server never
     # holds more than MAX_PUBLIC_IPS_PER_SERVER public IPs. false = wait for each removal.
@@ -191,7 +203,8 @@ DEFAULTS: Dict[str, Any] = {
     "PORT_ACTIVE_TIMEOUT_SEC": 180,
     "RELEASE_TIMEOUT_SEC": 600,       # ArvanCloud can take several minutes to remove an IP
     "RELEASE_RETRY_SEC": 60,          # send the release again this often while the IP is still listed
-    "ALLOCATION_SETTLE_SEC": 60,
+    "ALLOCATION_SETTLE_SEC": 240,     # an unanswered add-public-ip: wait this long for the new port
+    "ADD_IP_TIMEOUT_SEC": 120,        # add-public-ip can take over 30 s in some regions
     "EGRESS_ECHO_URLS": ["https://api.ipify.org", "https://ifconfig.me/ip",
                          "https://icanhazip.com"],
 
@@ -1176,7 +1189,8 @@ class ArvanAPI:
         (as the Terraform provider does); otherwise the given JSON body is sent."""
         url = self.add_public_ip_preview()["url"]
         resp = self.http.request("POST", url, headers=self._headers(), json_body=body,
-                                 idempotent=False, raw_body=None if body is not None else b"")
+                                 idempotent=False, raw_body=None if body is not None else b"",
+                                 timeout=float(self.cfg["ADD_IP_TIMEOUT_SEC"]))
         if 200 <= resp.status < 300:
             return resp.json
         raise ApiError("POST", url, resp.status,
@@ -2103,6 +2117,52 @@ echo down
 # =============================================================================
 # The agent
 # =============================================================================
+# ---- VM agent: from every public IPv4 on the server (except management), ping 1.1.1.1 and
+# 8.8.8.8 and log the result. Runs on its own (systemd), so it also works in panel mode while
+# management is unusable; the script reads the log afterwards over ssh.
+VM_AGENT_LOG = "/var/log/arvin-ip-watch.jsonl"
+VM_AGENT_SH = r"""#!/bin/sh
+# arvin-agent-badip VM agent: ping TARGETS from each public IPv4 of this server (except the
+# management IP) when it appears, then every EVERY seconds; one JSON line per test in LOG.
+MIP="__MIP__"; LOG="__LOG__"; TARGETS="__TARGETS__"; EVERY=__EVERY__
+while :; do
+  now=$(date +%s)
+  for pair in $(ip -4 -o addr show scope global | awk '{print $2"|"$4}'); do
+    dev=${pair%%|*}; ip=${pair#*|}; ip=${ip%%/*}
+    [ "$ip" = "$MIP" ] && continue
+    case "$ip" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) continue;; esac
+    f=/run/arvin-ip-watch.$ip
+    last=$(cat "$f" 2>/dev/null || echo 0)
+    [ $((now - last)) -lt "$EVERY" ] && continue
+    echo "$now" > "$f"
+    res=""
+    for t in $TARGETS; do
+      if ping -n -c 2 -W 2 -I "$ip" "$t" >/dev/null 2>&1; then r=ok; else r=fail; fi
+      res="$res\"$t\":\"$r\","
+    done
+    via=$(ip -4 route get 1.1.1.1 from "$ip" 2>&1 | head -n 1 | tr -d '"\\' | tr -s ' ')
+    echo "{\"t\":$now,\"ip\":\"$ip\",\"dev\":\"$dev\",$res\"route\":\"$via\"}" >> "$LOG"
+  done
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 2000000 ]; then
+    tail -n 2000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+  fi
+  sleep 5
+done
+"""
+VM_AGENT_UNIT = """[Unit]
+Description=arvin-agent-badip: ping 1.1.1.1 and 8.8.8.8 from each new public IP
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/arvin-ip-watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
 def _server_busy(exc: "ApiError") -> bool:
     """A refusal because the server is in the middle of another change (OpenStack: task_state)."""
     text = str(exc).lower()
@@ -2679,6 +2739,8 @@ class Agent:
                 new = {"ip": ip4, "port_id": pid,
                        "mac": str(data.get("mac_addr") or data.get("mac_address") or "").lower()}
         if not new:   # reply lost or unparsed: find it by diffing the port list
+            self.log.say("  waiting up to %ss for the new IP to show up in the port list ..."
+                         % cfg["ALLOCATION_SETTLE_SEC"])
             new = self._wait_for(lambda: self._find_new_port(ports_before), cfg["ALLOCATION_SETTLE_SEC"], 5)
         if not new:
             # keep 'pending' (with ports_before): the IP may still show up later, and
@@ -2752,6 +2814,11 @@ class Agent:
         the record pointed at before (kept by an earlier round). False if the record could not
         be updated: the round's IP is then released as usual and the record is left as it was."""
         fqdn, ip = self.cfg["DNS_RECORD"], pend["ip"]
+        if self.cfg.get("DNS_ONLY_GOOD") and rec.get("verdict") != "GOOD":
+            self.log.warning("dns_not_updated", record=fqdn, ip=ip, verdict=rec.get("verdict"),
+                             detail="only a GOOD IP goes into the record; it keeps pointing at %s"
+                             % ((self.state.kept or {}).get("ip") or "the IP it had"))
+            return False
         try:
             before = self.api.dns_set_a(fqdn, ip)
         except (AgentError, TransientError) as exc:
@@ -2803,6 +2870,121 @@ class Agent:
             self.state.releasing.append({"pend": kept, "rec": None, "recorded": True})
             self.state.save()
         return 2
+
+    # ---------------------------------------------------------------- VM agent --
+    def _vm_ssh_hosts(self) -> List[str]:
+        """Where the server can be reached: a kept (GOOD) IP first, since management is
+        unusable while it is attached; then the management IP."""
+        kept = (self.state.kept or {}).get("ip")
+        return [h for h in (kept, self.cfg["MANAGEMENT_IP"]) if h]
+
+    def _vm_ssh(self, fn: Callable[[], Any]) -> Any:
+        last: Optional[Exception] = None
+        for host in self._vm_ssh_hosts():
+            self.ssh.host = host
+            try:
+                return fn()
+            except AgentError as exc:
+                last = exc
+                self.log.warning("vm_ssh_failed", host=host, error=str(exc)[:200])
+            finally:
+                self.ssh.host = self.cfg["MANAGEMENT_IP"]
+        raise AgentError("could not reach the server over ssh (%s): %s"
+                         % (", ".join(self._vm_ssh_hosts()), last))
+
+    def vm_agent(self, action: str) -> int:
+        """install | remove | show the VM agent (over ssh, with sudo)."""
+        self._require_init()
+        if action == "install":
+            script = (VM_AGENT_SH.replace("__MIP__", self.cfg["MANAGEMENT_IP"]).replace("__LOG__", VM_AGENT_LOG)
+                      .replace("__TARGETS__", " ".join(self.cfg["VM_PING_TARGETS"]))
+                      .replace("__EVERY__", str(int(self.cfg["VM_PING_EVERY_SEC"]))))
+            sh = ("cat > /usr/local/sbin/arvin-ip-watch <<'ARVIN_EOF'\n%sARVIN_EOF\n"
+                  "chmod 755 /usr/local/sbin/arvin-ip-watch\n"
+                  "cat > /etc/systemd/system/arvin-ip-watch.service <<'ARVIN_EOF'\n%sARVIN_EOF\n"
+                  "systemctl daemon-reload\nsystemctl enable arvin-ip-watch >/dev/null 2>&1\n"
+                  "systemctl restart arvin-ip-watch\nsleep 1\nsystemctl is-active arvin-ip-watch\n"
+                  % (script, VM_AGENT_UNIT))
+            out = self._vm_ssh(lambda: self.ssh.sudo_sh(sh, timeout=60)).stdout.strip()
+            with self.state.lock:
+                self.state.data["vm_agent"] = True
+                self.state.save()
+            print("VM agent installed on %s (%s): it pings %s from every new public IP, logged in %s"
+                  % (self.cfg["MANAGEMENT_IP"], out.splitlines()[-1] if out else "?",
+                     " and ".join(self.cfg["VM_PING_TARGETS"]), VM_AGENT_LOG))
+            return 0
+        if action == "remove":
+            self._vm_ssh(lambda: self.ssh.sudo_sh(
+                "systemctl disable --now arvin-ip-watch 2>/dev/null || true\n"
+                "rm -f /usr/local/sbin/arvin-ip-watch /etc/systemd/system/arvin-ip-watch.service\n"
+                "systemctl daemon-reload\n", timeout=60))
+            with self.state.lock:
+                self.state.data["vm_agent"] = False
+                self.state.save()
+            print("VM agent removed from %s" % self.cfg["MANAGEMENT_IP"])
+            return 0
+        rows = [r for r in load_results() if r.get("server") == self.cfg["MANAGEMENT_IP"] and r.get("ip")
+                and r.get("round") != 0 and r.get("cycles")]
+        print(self.vm_report(rows[-int(self.cfg.get("VM_SHOW_LAST") or 10):], since=0))
+        return 0
+
+    def vm_log(self) -> List[Dict[str, Any]]:
+        out = self._vm_ssh(lambda: self.ssh.run("tail -n 3000 %s 2>/dev/null || true" % VM_AGENT_LOG,
+                                                 check=False, timeout=60)).stdout
+        entries = []
+        for line in out.splitlines():
+            with contextlib.suppress(ValueError):
+                e = json.loads(line)
+                if isinstance(e, dict) and e.get("ip"):
+                    entries.append(e)
+        return entries
+
+    def vm_report(self, rows: List[Dict[str, Any]], since: float) -> str:
+        """What the server itself saw for each tested IP: was the address on the VM, and could
+        it ping VM_PING_TARGETS from it."""
+        entries = self.vm_log()
+        targets = list(self.cfg["VM_PING_TARGETS"])
+        fmt = "%-16s %-7s %-12s " + " ".join("%-13s" for _ in targets) + " %s"
+        lines = ["server-side checks on %s (the VM agent pings from each test IP):" % self.cfg["MANAGEMENT_IP"],
+                 fmt % tuple(["IP", "STATE", "ON VM"] + ["ping " + t for t in targets] + ["ROUTE"])]
+        result: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            ip = r["ip"]
+            mine = [e for e in entries if e.get("ip") == ip and float(e.get("t") or 0) >= since]
+            state = judge_row(r)[0] if r.get("cycles") else r.get("verdict") or "?"
+            if not mine:
+                cells = ["no"] + ["-" for _ in targets] + ["the panel never put this address on the VM"]
+                result[ip] = {"on_vm": False}
+            else:
+                cells = ["yes (%s)" % (mine[-1].get("dev") or "?")]
+                res: Dict[str, Any] = {"on_vm": True, "dev": mine[-1].get("dev"), "route": mine[-1].get("route")}
+                for t in targets:
+                    ok = sum(1 for e in mine if e.get(t) == "ok")
+                    cells.append("%s %d/%d" % ("ok" if ok else "FAIL", ok, len(mine)))
+                    res[t] = "%d/%d" % (ok, len(mine))
+                cells.append(str(mine[-1].get("route") or "")[:60])
+                result[ip] = res
+            r["vm"] = result[ip]
+            lines.append((fmt % tuple([ip, state] + cells)).rstrip())
+        lines.append("ON VM no: the address never showed up on the server. ping FAIL from an address that "
+                     "is on the VM: the server cannot send from it (routing on the VM, or ArvanCloud's network)")
+        text = "\n".join(lines)
+        with contextlib.suppress(OSError):
+            with open(os.path.join(server_dir(self.cfg["MANAGEMENT_IP"]), "vm-checks.txt"), "a",
+                      encoding="utf-8") as fh:
+                fh.write("\n[%s]\n%s\n" % (iso(), text))
+        return text
+
+    def vm_report_after_run(self) -> None:
+        """After a run: if the VM agent is installed, print what the server saw."""
+        if not self.state.data.get("vm_agent") or not self.last_rows:
+            return
+        try:
+            print("\n" + self.vm_report([r for r in self.last_rows if r.get("ip")],
+                                        since=self.run_started - 60))
+        except AgentError as exc:
+            self.log.warning("vm_report_failed", error=str(exc)[:300],
+                             detail="run `%s vm-agent show` later" % PROJECT)
 
     def _finish_rec(self, rec: Dict[str, Any]) -> None:
         """The verdict of a tested IP, from its checks."""
@@ -2872,6 +3054,15 @@ class Agent:
             self._record_cycle(rec, first)          # nobody answered within READY_WAIT_SEC: DOWN
             if cfg["DOWN_PING_CHECK"]:
                 self._diagnose_down(pend, rec)
+            if cfg.get("PAUSE_ON_DOWN") and sys.stdin.isatty():
+                self.log.say(
+                    "\n  PAUSED: %s (port %s, MAC %s) is attached but answers nobody.\n"
+                    "  Open the server's console in the panel and run:\n"
+                    "    ip -br addr; ip route; ip rule; sudo tcpdump -ni any icmp or port 22\n"
+                    "  (then ping %s from anywhere and watch tcpdump). Press Enter to release it and go on ..."
+                    % (ip, pend.get("port_id"), pend.get("mac"), ip))
+                with contextlib.suppress(EOFError):
+                    input()
             return
         for i in range(int(cfg["CHECKS_PER_IP"])):
             self.guard_beat()
@@ -3059,6 +3250,7 @@ class Agent:
         """Run `rounds` rounds on this server. summary=False (parallel run): the caller prints
         one combined summary for all servers."""
         self.last_rows = []
+        self.run_started = time.time()
         _TL.stopping = False
         self._require_init()
         self.api.server_id = self.cfg["SERVER_ID"]
@@ -3139,6 +3331,7 @@ class Agent:
                             self.cfg["MANAGEMENT_IP"]))
         if summary:
             print("\n" + run_report(out))
+            self.vm_report_after_run()
             save_state_file()
             if self.state.pending or self.state.releasing:
                 print("\n!! a test IP is still attached or not confirmed removed: run `%s cleanup --yes`"
@@ -3426,6 +3619,8 @@ def run_parallel(cfgs: List[Dict[str, Any]]) -> int:
     rows = [r for ag in agents for r in getattr(ag, "last_rows", [])]
     rows.sort(key=lambda r: (r.get("finished_at") or "", r.get("server") or ""))
     print("\n" + run_report(rows))
+    for ag in agents:                  # one server at a time: ssh may ask for a touch/PIN
+        ag.vm_report_after_run()
     save_state_file()
     pending = [ag.cfg["MANAGEMENT_IP"] for ag in agents
                if State(ag.cfg["MANAGEMENT_IP"]).pending or State(ag.cfg["MANAGEMENT_IP"]).releasing]
@@ -3462,6 +3657,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--check-port", type=int)
     p.add_argument("--no-baseline", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--pause-on-down", action="store_true",
+                   help="when an IP is DOWN, wait for Enter before releasing it (to inspect it in the console)")
     p.add_argument("--sequential", action="store_true",
                    help="several management IPs: test one server after another, not all at once")
     p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
@@ -3473,13 +3670,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--bad", action="store_true", help="only BAD IPs")
     p.add_argument("--good", action="store_true", help="only GOOD IPs")
     p.add_argument("--last", type=int, default=0)
+    p = sub.add_parser("vm-agent", help="install/remove the VM agent that pings 1.1.1.1 and 8.8.8.8 "
+                                        "from each test IP on the server, or show what it saw")
+    p.add_argument("action", choices=["install", "remove", "show"])
     sub.add_parser("status", help="show config and anything pending")
     sub.add_parser("state", help="one line per IP: GOOD/BAD and the result from each region")
     sub.add_parser("inspect", help="read-only: save what the API returns for the server(s)")
     a = ap.parse_args(argv)
     a.server_id_check = bool(getattr(a, "server_id", None))
     for name in ("server_id", "management_ip", "rounds", "checks_per_ip", "check_type", "check_port",
-                 "no_baseline", "dry_run", "sequential", "yes", "bad", "good", "last", "ips", "release_kept"):
+                 "no_baseline", "dry_run", "sequential", "yes", "bad", "good", "last", "ips", "release_kept",
+                 "pause_on_down", "action"):
         if not hasattr(a, name):
             setattr(a, name, None)
     if not a.cmd:
@@ -3493,7 +3694,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "test":
         ov.update(ROUNDS=a.rounds, TOTAL_IPS=a.ips, CHECKS_PER_IP=a.checks_per_ip, CHECK_TYPE=a.check_type,
                   CHECK_PORT=a.check_port, BASELINE_CHECK=False if a.no_baseline else None,
-                  PARALLEL=False if a.sequential else None)
+                  PARALLEL=False if (a.sequential or a.pause_on_down) else None,
+                  PAUSE_ON_DOWN=True if a.pause_on_down else None)
     if a.cmd == "init":
         ov["SERVER_ID"] = a.server_id
         ov["MANAGEMENT_IP"] = a.management_ip
@@ -3608,6 +3810,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     r = agent.preflight()
                 elif a.cmd == "cleanup":
                     r = agent.cleanup(release_kept=bool(a.release_kept))
+                elif a.cmd == "vm-agent":
+                    r = agent.vm_agent(a.action)
                 elif a.dry_run:
                     r = agent.dry_run_report(int(c["ROUNDS"]))
                 else:
