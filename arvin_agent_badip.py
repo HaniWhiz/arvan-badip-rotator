@@ -18,7 +18,7 @@ One test run does ROUNDS rounds (default 5). Each round:
      the hot-plugged NIC. The management IP and its routing are never touched.
   3. TEST      it from Iranian check-host.net nodes, CHECKS_PER_IP times,
                with control nodes outside Iran to rule out "server down".
-  4. RELEASE   it: remove it from the OS, detach its port with the API, and
+  4. RELEASE   it: remove it from the OS, delete its port with the API, and
                wait until the panel no longer lists it.
   5. SAVE      the result to results.jsonl and results.csv.
 
@@ -184,7 +184,7 @@ DEFAULTS: Dict[str, Any] = {
     "NIC_APPEAR_TIMEOUT_SEC": 120,
     "PORT_ACTIVE_TIMEOUT_SEC": 180,
     "RELEASE_TIMEOUT_SEC": 600,       # ArvanCloud can take several minutes to remove an IP
-    "RELEASE_RETRY_SEC": 150,         # send the release again this often while the IP is still listed
+    "RELEASE_RETRY_SEC": 60,          # send the release again this often while the IP is still listed
     "ALLOCATION_SETTLE_SEC": 60,
     "EGRESS_ECHO_URLS": ["https://api.ipify.org", "https://ifconfig.me/ip",
                          "https://icanhazip.com"],
@@ -210,11 +210,13 @@ DEFAULTS: Dict[str, Any] = {
     "IRAN_CONTROL_TARGET": "1.1.1.1:443",
     # check-host.net pacing. Its limits are not documented, so both values are cautious:
     #   CHECK_SPACING_SEC          between two checks of the SAME IP
-    #   CHECKHOST_MIN_SPACING_SEC  between any two requests, from all servers together
+    #   CHECKHOST_MIN_SPACING_SEC  between any two requests, from all servers together; doubled
+    #                              (up to CHECKHOST_MAX_SPACING_SEC) each time check-host refuses one
     # One server alone sends one request per CHECK_SPACING_SEC. Servers tested at the same
     # time interleave, up to one request per CHECKHOST_MIN_SPACING_SEC.
-    "CHECK_SPACING_SEC": 30,
-    "CHECKHOST_MIN_SPACING_SEC": 30,
+    "CHECK_SPACING_SEC": 20,
+    "CHECKHOST_MIN_SPACING_SEC": 10,
+    "CHECKHOST_MAX_SPACING_SEC": 60,
     "CHECKHOST_RESULT_WAIT_SEC": 30,
     "CHECKHOST_RESULT_POLL_SEC": 3,
     "CHECKHOST_LIMIT_BACKOFF_SEC": 120,
@@ -1136,14 +1138,15 @@ class ArvanAPI:
         return self.call("GET", self._r("/networks")) or []
 
     def get_quotas(self) -> Any:
-        return self.call("GET", self._r("/quotas"))
+        return self.call("GET", self._r("/quota"))
 
-    # Endpoints below are the ones ArvanCloud's own Terraform provider uses
-    # (github.com/arvancloud/terraform-provider-arvan, internal/api/iaas):
-    #   POST  /servers/{id}/add-public-ip          {"type": "ipv4", "security_groups": [firewall id]}
-    #                                              (the provider sends no body; the real API refuses that)
-    #   PATCH /networks/{port_id}/detach           {"server_id": ...}
-    #   GET   /networks                            subnets[].servers[].ips[] = the ports
+    # Endpoints (ArvanCloud IaaS API 1.0, https://www.arvancloud.ir/api/iaas/1.0):
+    #   POST   /servers/{id}/add-public-ip         {"type": "ipv4", "security_groups": [firewall id]}
+    #   DELETE /ports/{port_id}                    "deletes an instance port, this deallocates its
+    #                                              public IP address as well" = releases a test IP
+    #   GET    /networks                           subnets[].servers[].ips[] = the ports
+    # PATCH /networks/{id}/detach takes a NETWORK id and detaches the whole network from the
+    # server; it is only a fallback for an API that has no DELETE /ports/{id}.
     def add_public_ip_preview(self) -> Dict[str, Any]:
         return {"method": "POST", "url": self._r("/servers/%s/add-public-ip" % self.server_id),
                 "body": None}
@@ -1188,12 +1191,17 @@ class ArvanAPI:
         return out
 
     def detach_preview(self, port_id: str) -> Dict[str, Any]:
-        return {"method": "PATCH", "url": self._r("/networks/%s/detach" % port_id),
-                "body": {"server_id": self.server_id}}
+        return {"method": "DELETE", "url": self._r("/ports/%s" % port_id), "body": None}
 
     def detach_port(self, port_id: str) -> Any:
+        """Release a test IP: DELETE /ports/{port_id}."""
         p = self.detach_preview(port_id)
-        return self.call("PATCH", p["url"], body=p["body"], idempotent=False)
+        return self.call("DELETE", p["url"], idempotent=True)
+
+    def legacy_detach(self, port_id: str) -> Any:
+        """Old route (PATCH /networks/{id}/detach), used only if DELETE /ports/{id} is not there."""
+        return self.call("PATCH", self._r("/networks/%s/detach" % port_id),
+                         body={"server_id": self.server_id}, idempotent=False)
 
     @staticmethod
     def server_ipv4s(server: Dict[str, Any]) -> List[str]:
@@ -1298,6 +1306,7 @@ class CheckHost:
     # Shared by every server in a run: check-host.net sees one client, so submissions from
     # all servers are paced together (one per CHECKHOST_MIN_SPACING_SEC).
     last_submit = 0.0
+    spacing: Optional[float] = None    # current pacing; starts at CHECKHOST_MIN_SPACING_SEC
     _lock = threading.Lock()
     PREFERRED_CONTROL_COUNTRIES = ("de", "nl", "fi", "fr", "se", "gb", "pl", "ch", "at", "cz")
 
@@ -1363,7 +1372,9 @@ class CheckHost:
         q = [("host", host)] + [("node", n) for n in nodes]
         url = "%s/check-%s?%s" % (self.base, ctype, urllib.parse.urlencode(q))
         with CheckHost._lock:                               # servers take turns
-            wait = CheckHost.last_submit + float(self.cfg["CHECKHOST_MIN_SPACING_SEC"]) - time.time()
+            if CheckHost.spacing is None:
+                CheckHost.spacing = float(self.cfg["CHECKHOST_MIN_SPACING_SEC"])
+            wait = CheckHost.last_submit + CheckHost.spacing - time.time()
             if wait > 0:
                 self.log.debug("checkhost_pacing", sleep_sec=int(wait))
                 nap(wait)
@@ -1400,8 +1411,12 @@ class CheckHost:
                     backoff = float(self.cfg["CHECKHOST_LIMIT_BACKOFF_SEC"])
                     self.log.warning("checkhost_limit_backoff", sleep_sec=backoff)
                     with CheckHost._lock:                   # every server backs off, not only this one
-                        CheckHost.last_submit = max(CheckHost.last_submit, time.time() + backoff
-                                                    - float(self.cfg["CHECKHOST_MIN_SPACING_SEC"]))
+                        cur = CheckHost.spacing or float(self.cfg["CHECKHOST_MIN_SPACING_SEC"])
+                        CheckHost.spacing = min(max(cur * 2, 1.0),
+                                                max(cur, float(self.cfg["CHECKHOST_MAX_SPACING_SEC"])))
+                        self.log.warning("checkhost_slower", spacing_sec=int(CheckHost.spacing))
+                        CheckHost.last_submit = max(CheckHost.last_submit,
+                                                    time.time() + backoff - CheckHost.spacing)
         raise InconclusiveError("check-host.net rate limit persisted")
 
 
@@ -2328,15 +2343,29 @@ class Agent:
             self._send_detach(pend)
 
     def _send_detach(self, pend: Dict[str, Any]) -> None:
+        """DELETE /ports/{port_id}. Whether the IP is really gone is decided from what the API
+        lists, not from this reply."""
+        port_id = pend["port_id"]
         try:
-            self.api.detach_port(pend["port_id"])
+            self.api.detach_port(port_id)
+            return
         except AmbiguousRequestError as exc:
             self.log.warning("release_ambiguous", error=str(exc))
+            return
         except ApiError as exc:
-            # e.g. a second request while the first is still being carried out. Whether the
-            # IP is really gone is decided from what the API lists.
-            if exc.kind != "not_found":
+            if exc.status not in (404, 405):
+                # e.g. a second request while the first is still being carried out
                 self.log.warning("release_request_refused", ip=pend.get("ip"), error=str(exc))
+                return
+            # 404: the port is gone, or this API has no DELETE /ports/{id}; the listing decides
+            if not any(x["port_id"] == port_id for x in self.api.public_inventory()):
+                return
+            self.log.warning("release_delete_port_unsupported", ip=pend.get("ip"), error=str(exc),
+                             detail="still listed; trying PATCH /networks/{id}/detach")
+        try:
+            self.api.legacy_detach(port_id)
+        except AgentError as exc:
+            self.log.warning("release_request_refused", ip=pend.get("ip"), error=str(exc))
 
     def confirm_release(self, pend: Dict[str, Any]) -> bool:
         """Wait until neither the port listing nor the server's address list has the test IP.
@@ -2962,7 +2991,8 @@ class Agent:
               % (int(self.cfg["CHECKS_PER_IP"]), self.cfg["CHECK_TYPE"],
                  "" if self.cfg["CHECK_TYPE"] == "ping" else ":%s" % self.cfg["CHECK_PORT"],
                  ", ".join(n.split(".")[0] for n in self.ch.probe_nodes())))
-        print("  4. %s %s %s, then wait until the port is gone" % (d["method"], d["url"], json.dumps(d["body"])))
+        print("  4. %s %s%s, then wait until the port is gone"
+              % (d["method"], d["url"], " " + json.dumps(d["body"]) if d["body"] is not None else ""))
         print("  5. append to %s" % os.path.join(HOME_DIR, "results.csv"))
         print("\nmutating HTTP requests made during this dry run: %d" % len(self.http.mutations))
         return 0
