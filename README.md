@@ -29,6 +29,16 @@ A test IP left behind by an interrupted run (Ctrl-C, a closed laptop) is removed
 
 Only the API key is needed. `ssh_user` and `ssh_key` are ignored.
 
+### DNS rotation (`dns_record`)
+
+Give a server block a `dns_record` (for example `bamdad.example.com`, a domain in the panel's CDN section; the same API key is used) and each round becomes:
+
+1. Add a new IP and check it, as above.
+2. Point the record's A value at the new IP (`PUT /cdn/4.0/domains/{zone}/dns-records/{id}`; the record's other settings are kept, and it is created if missing). The script reads the record back to confirm it.
+3. **Keep** the new IP, and remove the IP the record pointed at before (the one kept by the previous round). The management IP is never removed.
+
+The new IP goes into DNS before the old one is removed, so the name always points at an attached IP. The last IP of a run stays attached and in the record; `status` shows it. `cleanup --yes --release-kept` points the record back at the management IP and removes the kept IP. If the record can't be updated, the round's IP is released as usual and the record is left as it was.
+
 **`ssh`.** For images where nothing configures the new card: the script does it over SSH, as described below.
 
 ## What one round does (ssh mode)

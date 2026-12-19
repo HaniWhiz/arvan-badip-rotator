@@ -73,6 +73,12 @@ PROJECT = "arvin-agent-badip"
 DEFAULTS: Dict[str, Any] = {
     # ---- ArvanCloud panel (API key) ---------------------------------------
     "ARVAN_API_BASE": "https://napi.arvancloud.ir/ecc/v1",
+    "CDN_API_BASE": "https://napi.arvancloud.ir/cdn/4.0",
+    # DNS rotation: when a server has a dns_record (e.g. bamdad.r-one.ir), every round's new IP
+    # is KEPT, the record's A value is pointed at it, and the IP kept by the round before is
+    # removed. The last IP of a run stays attached and in the record. Empty = test and release.
+    "DNS_RECORD": "",
+    "DNS_TTL": 120,                   # used only when the A record has to be created
     "API_KEY_PREFIX": "Apikey ",
     "API_KEY": "",                    # the key itself OR the path of a file holding it
     "API_KEY_FILE": "",               # old name of API_KEY (value or path accepted)
@@ -453,7 +459,8 @@ def _yaml_split(s: str) -> List[str]:
 
 
 # These keys may repeat: each `management_ip:` starts a block for one more server.
-SERVER_BLOCK_KEYS = ("management_ip", "region", "server_id")
+SERVER_BLOCK_KEYS = ("management_ip", "region", "server_id", "dns_record")
+FQDN_RE = r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\.?"
 
 
 def parse_simple_yaml(text: str, src: str = "yaml",
@@ -550,7 +557,11 @@ def server_blocks(blocks: List[Tuple[str, Any, str]]) -> Optional[List[str]]:
                              % (where, ip))
         region = str((g.get("region") or ("", ""))[0] or "").strip()
         sid = str((g.get("server_id") or ("", ""))[0] or "").strip()
-        lines.append(", ".join(x for x in (region, str(ip).strip(), sid) if x))
+        dns = str((g.get("dns_record") or ("", ""))[0] or "").strip().lower()
+        if dns and not re.fullmatch(FQDN_RE, dns):
+            raise AgentError("%s: dns_record %r is not a domain name (e.g. bamdad.example.com)"
+                             % (g["dns_record"][1], dns))
+        lines.append(", ".join(x for x in (region, str(ip).strip(), sid, dns) if x))
     return lines
 
 
@@ -638,12 +649,14 @@ def parse_servers(items: Any) -> List[Dict[str, str]]:
         line = str(raw or "").strip()
         if not line:
             continue
-        e = {"ip": "", "region": "", "name": "", "server_id": ""}
+        e = {"ip": "", "region": "", "name": "", "server_id": "", "dns_record": ""}
         for tok in re.split(r"[,\s]+", line):
             if not tok:
                 continue
             if _is_ipv4(tok):
                 e["ip"] = tok
+            elif re.fullmatch(FQDN_RE, tok.lower()):
+                e["dns_record"] = tok.lower().rstrip(".")
             elif re.fullmatch(UUID_RE, tok):
                 e["server_id"] = tok.lower()
             elif re.fullmatch(REGION_CODE_RE, tok.lower()):
@@ -709,6 +722,7 @@ def server_config(base: Dict[str, Any], ip: str, index: int, count: int,
         else:
             cfg["REGION"] = requested or saved_region or DEFAULTS["REGION"]
         cfg["SERVER_ID"] = entry.get("server_id") or saved_sid
+        cfg["DNS_RECORD"] = entry.get("dns_record") or ""
         return cfg
     # server_id may be one UUID (single server) or a comma list in the same order as the IPs
     sids = [x.strip() for x in str(base.get("SERVER_ID") or "").split(",") if x.strip()]
@@ -784,7 +798,7 @@ class State:
 
     def __init__(self, ip: str) -> None:
         self.path = os.path.join(server_dir(ip), "state.json")
-        self.data: Dict[str, Any] = {"pending": None, "runs": 0, "releasing": []}
+        self.data: Dict[str, Any] = {"pending": None, "runs": 0, "releasing": [], "kept": None}
         self.lock = threading.RLock()
         if os.path.isfile(self.path):
             with open(self.path, encoding="utf-8") as fh:
@@ -803,6 +817,11 @@ class State:
     @property
     def pending(self) -> Optional[Dict[str, Any]]:
         return self.data.get("pending")
+
+    @property
+    def kept(self) -> Optional[Dict[str, Any]]:
+        """DNS rotation: the IP kept attached because the DNS record points at it."""
+        return self.data.get("kept")
 
 
 RESULT_FIELDS = ["finished_at", "server", "run_id", "round", "ip", "port_id", "verdict", "reason",
@@ -1203,6 +1222,65 @@ class ArvanAPI:
         """Old route (PATCH /networks/{id}/detach), used only if DELETE /ports/{id} is not there."""
         return self.call("PATCH", self._r("/networks/%s/detach" % port_id),
                          body={"server_id": self.server_id}, idempotent=False)
+
+    # ---- CDN DNS (same API key): {CDN_API_BASE}/domains/{zone}/dns-records[/{id}] ----------
+    # An A record's value is a list of {"ip", "port", "weight", "country"}.
+    DNS_FIELDS = ("type", "name", "value", "ttl", "cloud", "upstream_https", "ip_filter_mode")
+
+    def _dns_url(self, zone: str, rid: str = "") -> str:
+        return "%s/domains/%s/dns-records%s" % (self.cfg["CDN_API_BASE"].rstrip("/"), zone,
+                                                "/" + rid if rid else "")
+
+    def dns_find_a(self, fqdn: str) -> Tuple[str, str, Optional[Dict[str, Any]]]:
+        """fqdn -> (zone, record name, the A record or None). The zone is the longest parent
+        domain the CDN account has (bamdad.r-one.ir -> r-one.ir, name "bamdad")."""
+        labels = fqdn.lower().rstrip(".").split(".")
+        last: Optional[AgentError] = None
+        for i in range(0, len(labels) - 1):
+            zone, name = ".".join(labels[i:]), ".".join(labels[:i]) or "@"
+            try:
+                recs = self.call("GET", self._dns_url(zone) + "?" + urllib.parse.urlencode(
+                    {"search": "" if name == "@" else name, "per_page": 100})) or []
+            except ApiError as exc:
+                if exc.status in (400, 404, 422):     # not a domain of this account: try its parent
+                    last = exc
+                    continue
+                raise
+            hit = [r for r in recs if isinstance(r, dict) and str(r.get("type") or "").lower() == "a"
+                   and str(r.get("name") or "").lower().rstrip(".") in (name, fqdn.lower().rstrip("."))]
+            return zone, name, (hit[0] if hit else None)
+        raise AbortRun("no CDN domain of this account contains %s (%s); add the domain in the "
+                       "panel's CDN section, or check dns_record" % (fqdn, last))
+
+    @staticmethod
+    def dns_a_ips(record: Optional[Dict[str, Any]]) -> List[str]:
+        vals = (record or {}).get("value") or []
+        vals = vals if isinstance(vals, list) else [vals]
+        return [str(v.get("ip")) for v in vals if isinstance(v, dict) and v.get("ip")]
+
+    def dns_set_a(self, fqdn: str, ip: str) -> List[str]:
+        """Point the A record at `ip` (only that IP), creating it if needed. Returns the IPs it
+        had before. Keeps the record's other settings (TTL, CDN proxy on/off, ...)."""
+        zone, name, rec = self.dns_find_a(fqdn)
+        before = self.dns_a_ips(rec)
+        if rec is None:
+            body: Dict[str, Any] = {"type": "a", "name": name, "ttl": int(self.cfg["DNS_TTL"]), "cloud": False,
+                                    "value": [{"ip": ip, "port": None, "weight": 100, "country": ""}],
+                                    "upstream_https": "default",
+                                    "ip_filter_mode": {"count": "single", "order": "none", "geo_filter": "none"}}
+            self.call("POST", self._dns_url(zone), body=body, idempotent=False)
+        else:
+            body = {k: rec[k] for k in self.DNS_FIELDS if k in rec}
+            vals = rec.get("value") if isinstance(rec.get("value"), list) else []
+            first = dict(vals[0]) if vals and isinstance(vals[0], dict) else {}
+            first["ip"] = ip
+            body["value"] = [first]
+            self.call("PUT", self._dns_url(zone, str(rec["id"])), body=body, idempotent=True)
+        _z, _n, now = self.dns_find_a(fqdn)
+        if self.dns_a_ips(now) != [ip]:
+            raise AgentError("the A record of %s shows %s after the update, not %s"
+                             % (fqdn, self.dns_a_ips(now) or "nothing", ip))
+        return before
 
     @staticmethod
     def server_ipv4s(server: Dict[str, Any]) -> List[str]:
@@ -2072,7 +2150,12 @@ class Agent:
                              % (self.cfg.get("MANAGEMENT_IP"), ", ".join(missing), PROJECT))
 
     def _protected(self) -> Tuple[set, set]:
-        return ({self.cfg["MANAGEMENT_PORT_ID"]}, {self.cfg["MANAGEMENT_IP"]})
+        ports, ips = {self.cfg["MANAGEMENT_PORT_ID"]}, {self.cfg["MANAGEMENT_IP"]}
+        kept = self.state.kept
+        if kept:                                  # the IP the DNS record points at
+            ports.add(kept.get("port_id"))
+            ips.add(kept.get("ip"))
+        return ports, ips
 
     def _mgmt_vars(self) -> str:
         c = self.cfg
@@ -2610,9 +2693,12 @@ class Agent:
         self.last_rows.append(rec)                          # this run's report
         self.log.info("allocated", round=n, ip=new["ip"], port_id=new["port_id"], mac=new.get("mac"),
                       seen_before=rec["seen_before"])
+        finished = False                                    # False: Ctrl-C / stop in flight
         try:
             self._configure_and_test(pend, rec)
+            finished = True
         except (AgentError, TransientError) as exc:
+            finished = True
             rec["error"] = str(exc)
             self.log.error("round_error", round=n, ip=new["ip"], error=str(exc))
             if isinstance(exc, AbortRun):
@@ -2622,35 +2708,101 @@ class Agent:
             with shielded():
                 self._finish_rec(rec)
                 background = self.panel and bool(cfg["OVERLAP_RELEASE"])
-                try:
-                    self.request_release(pend)
-                    requested = True
-                except (AgentError, TransientError) as exc:
-                    requested = False
-                    rec["released"] = False
-                    rec["error"] = ((rec["error"] or "") + "; release: %s" % exc).lstrip("; ")
-                if requested and background:
-                    self._release_in_background(pend, rec)
-                else:
-                    if requested:
-                        try:
-                            rec["released"] = self.confirm_release(pend)
-                        except (AgentError, TransientError) as exc:
-                            rec["released"] = False
-                            rec["error"] = ((rec["error"] or "") + "; release: %s" % exc).lstrip("; ")
-                    if rec["released"]:
-                        self.state.data["pending"] = None
-                        self.state.save()
+                rotated = bool(cfg.get("DNS_RECORD") and finished and not rec.get("abort")
+                               and self._rotate_dns(pend, rec))
+                if rotated:
                     append_result(rec)
+                else:
+                    try:
+                        self.request_release(pend)
+                        requested = True
+                    except (AgentError, TransientError) as exc:
+                        requested = False
+                        rec["released"] = False
+                        rec["error"] = ((rec["error"] or "") + "; release: %s" % exc).lstrip("; ")
+                    if requested and background:
+                        self._release_in_background(pend, rec)
+                    else:
+                        if requested:
+                            try:
+                                rec["released"] = self.confirm_release(pend)
+                            except (AgentError, TransientError) as exc:
+                                rec["released"] = False
+                                rec["error"] = ((rec["error"] or "") + "; release: %s" % exc).lstrip("; ")
+                        if rec["released"]:
+                            self.state.data["pending"] = None
+                            self.state.save()
+                        append_result(rec)
+        return self._round_done(n, rec)
+
+    def _round_done(self, n: int, rec: Dict[str, Any]) -> Dict[str, Any]:
         self.log.info("round_result", round=n, ip=rec["ip"], verdict=rec["verdict"],
                       why=rec.get("reason") or "", regions=rec["regions_text"],
-                      released="being removed in the background" if rec["released"] is None else rec["released"])
+                      released=("kept: %s points at it" % self.cfg["DNS_RECORD"]) if rec.get("kept") else
+                      "being removed in the background" if rec["released"] is None else rec["released"])
         if rec["released"] is False:
             raise AbortRun("test IP %s (port %s) could NOT be confirmed released; stopping. Run "
                            "`%s cleanup --yes` or detach it in the panel" % (rec["ip"], rec["port_id"], PROJECT))
         if rec.get("abort"):
             raise AbortRun(rec["error"])
         return rec
+
+    def _rotate_dns(self, pend: Dict[str, Any], rec: Dict[str, Any]) -> bool:
+        """DNS rotation: point DNS_RECORD at this round's IP and keep the IP; then remove the IP
+        the record pointed at before (kept by an earlier round). False if the record could not
+        be updated: the round's IP is then released as usual and the record is left as it was."""
+        fqdn, ip = self.cfg["DNS_RECORD"], pend["ip"]
+        try:
+            before = self.api.dns_set_a(fqdn, ip)
+        except (AgentError, TransientError) as exc:
+            self.log.error("dns_update_failed", record=fqdn, ip=ip, error=str(exc))
+            rec["error"] = ((rec.get("error") or "") + "; DNS: %s" % exc).lstrip("; ")
+            return False
+        self.log.info("dns_updated", record=fqdn, ip=ip, was=",".join(before) or "(new record)")
+        old = self.state.kept
+        with self.state.lock:
+            self.state.data["kept"] = dict(pend, dns_record=fqdn, kept_at=iso())
+            self.state.data["pending"] = None
+            self.state.save()
+        rec.update(kept=True, released=None)
+        if old and old.get("port_id") and old.get("port_id") != pend.get("port_id"):
+            self.log.info("removing_previous_ip", ip=old.get("ip"), port_id=old.get("port_id"))
+            try:
+                self.request_release(old)
+                self._release_in_background(old, None, recorded=True)
+            except (AgentError, TransientError) as exc:
+                self.log.error("previous_ip_not_removed", ip=old.get("ip"), error=str(exc))
+                with self.state.lock:                # still attached: remembered for cleanup
+                    self.state.releasing.append({"pend": old, "rec": None, "recorded": True})
+                    self.state.save()
+        return True
+
+    def release_kept(self) -> int:
+        """Point the DNS record back at the management IP and remove the kept IP."""
+        self._require_init()
+        self.api.server_id = self.cfg["SERVER_ID"]
+        kept = self.state.kept
+        if not kept:
+            print("no kept IP")
+            return 0
+        fqdn = kept.get("dns_record") or self.cfg.get("DNS_RECORD")
+        if fqdn:
+            self.api.dns_set_a(fqdn, self.cfg["MANAGEMENT_IP"])
+            self.log.info("dns_updated", record=fqdn, ip=self.cfg["MANAGEMENT_IP"], was=kept.get("ip"))
+        with self.state.lock:
+            self.state.data["kept"] = None
+            self.state.save()
+        with shielded():
+            ok = self.release(kept)
+        if ok:
+            append_result({"server": self.cfg["MANAGEMENT_IP"], "ip": kept.get("ip"), "port_id": kept.get("port_id"),
+                           "run_id": kept.get("run_id"), "round": kept.get("round"), "finished_at": iso(),
+                           "verdict": "RELEASED", "released": True})
+            return 0
+        with self.state.lock:
+            self.state.releasing.append({"pend": kept, "rec": None, "recorded": True})
+            self.state.save()
+        return 2
 
     def _finish_rec(self, rec: Dict[str, Any]) -> None:
         """The verdict of a tested IP, from its checks."""
@@ -2978,8 +3130,13 @@ class Agent:
                              "finishes them; the next run (or `%s cleanup --yes`) confirms them." % PROJECT)
                 rc = 4
         if (self.panel and out and not self.release_failed and not self.state.releasing
-                and not self._releases_in_flight()):
+                and not self._releases_in_flight() and not self.state.kept):
             self._mgmt_back()
+        if self.state.kept:
+            self.log.say("\nkept: %s is attached and %s points at it (`%s cleanup --yes --release-kept` "
+                         "points the record back at %s and removes it)"
+                         % (self.state.kept.get("ip"), self.state.kept.get("dns_record"), PROJECT,
+                            self.cfg["MANAGEMENT_IP"]))
         if summary:
             print("\n" + run_report(out))
             save_state_file()
@@ -3026,17 +3183,29 @@ class Agent:
               % (int(self.cfg["CHECKS_PER_IP"]), self.cfg["CHECK_TYPE"],
                  ":%s" % self.cfg["CHECK_PORT"] if checks_a_port(self.cfg) else "",
                  ", ".join(n.split(".")[0] for n in self.ch.probe_nodes())))
-        print("  4. %s %s%s, then wait until the port is gone"
-              % (d["method"], d["url"], " " + json.dumps(d["body"]) if d["body"] is not None else ""))
+        if self.cfg.get("DNS_RECORD"):
+            print("  4. DNS rotation: PUT %s (A record %s -> <NEW_IP>); the new IP is KEPT, and the IP "
+                  "kept before is removed: %s %s"
+                  % (self.api._dns_url("<zone>", "<record id>"), self.cfg["DNS_RECORD"], d["method"], d["url"]))
+        else:
+            print("  4. %s %s%s, then wait until the port is gone"
+                  % (d["method"], d["url"], " " + json.dumps(d["body"]) if d["body"] is not None else ""))
         print("  5. append to %s" % os.path.join(HOME_DIR, "results.csv"))
         print("\nmutating HTTP requests made during this dry run: %d" % len(self.http.mutations))
         return 0
 
     # ---------------------------------------------------------------- cleanup --
-    def cleanup(self) -> int:
-        """Remove every test IP an interrupted run left behind, and wait until it is confirmed."""
+    def cleanup(self, release_kept: bool = False) -> int:
+        """Remove every test IP an interrupted run left behind, and wait until it is confirmed.
+        The IP kept for DNS rotation is left alone unless release_kept."""
         self._require_init()
         self.api.server_id = self.cfg["SERVER_ID"]
+        if release_kept:
+            rc = self.release_kept()
+            if rc:
+                return rc
+        elif self.state.kept:
+            print("kept (DNS record points at it, not removed): %s" % self.state.kept.get("ip"))
         if not (self.state.pending or self.state.releasing):
             print("nothing pending")
             return 0
@@ -3298,6 +3467,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     p = sub.add_parser("cleanup", help="release a test IP left behind by a crash")
     p.add_argument("--yes", action="store_true")
+    p.add_argument("--release-kept", action="store_true",
+                   help="DNS rotation: point the record back at the management IP and remove the kept IP")
     p = sub.add_parser("results", help="show saved results")
     p.add_argument("--bad", action="store_true", help="only BAD IPs")
     p.add_argument("--good", action="store_true", help="only GOOD IPs")
@@ -3308,7 +3479,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     a = ap.parse_args(argv)
     a.server_id_check = bool(getattr(a, "server_id", None))
     for name in ("server_id", "management_ip", "rounds", "checks_per_ip", "check_type", "check_port",
-                 "no_baseline", "dry_run", "sequential", "yes", "bad", "good", "last", "ips"):
+                 "no_baseline", "dry_run", "sequential", "yes", "bad", "good", "last", "ips", "release_kept"):
         if not hasattr(a, name):
             setattr(a, name, None)
     if not a.cmd:
@@ -3384,8 +3555,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(json.dumps(redact({k: c[k] for k in (
                     "REGION", "SERVER_ID", "SERVER_NAME", "MANAGEMENT_PORT_ID", "MANAGEMENT_IFACE",
                     "MANAGEMENT_GATEWAY", "SSH_USER", "ROUNDS", "CHECKS_PER_IP", "CHECK_TYPE",
-                    "CHECK_PORT")}), indent=2))
+                    "CHECK_PORT", "DNS_RECORD")}), indent=2))
                 print("pending:", json.dumps(st.pending) if st.pending else "none")
+                if st.kept:
+                    print("kept   : %s (%s points at it)" % (st.kept.get("ip"), st.kept.get("dns_record")))
                 if st.releasing:
                     print("being removed:", ", ".join(str((e.get("pend") or {}).get("ip")) for e in st.releasing))
             return 0
@@ -3434,7 +3607,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif a.cmd == "preflight":
                     r = agent.preflight()
                 elif a.cmd == "cleanup":
-                    r = agent.cleanup()
+                    r = agent.cleanup(release_kept=bool(a.release_kept))
                 elif a.dry_run:
                     r = agent.dry_run_report(int(c["ROUNDS"]))
                 else:

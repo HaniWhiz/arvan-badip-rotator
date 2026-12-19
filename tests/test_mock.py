@@ -75,8 +75,44 @@ def release_pid(method, url):
     return None
 
 
+# fake CDN DNS: zone r-one.ir with one A record "bamdad"
+dns = {"zone": "r-one.ir", "records": [{"id": "rec1", "type": "a", "name": "bamdad", "ttl": 120,
+                                        "cloud": False, "upstream_https": "default", "is_protected": False,
+                                        "ip_filter_mode": {"count": "single", "order": "none", "geo_filter": "none"},
+                                        "value": [{"ip": "185.1.1.10", "port": None, "weight": 100, "country": ""}]}],
+       "puts": [], "fail": False}
+
+
+def fake_dns(method, url, body):
+    rest = url.split("/cdn/4.0/domains/")[1]
+    zone, _, tail = rest.partition("/dns-records")
+    if zone != dns["zone"]:
+        raise m.ApiError(method, url, 404, "Domain not found", None)
+    if dns["fail"] and method != "GET":
+        raise m.ApiError(method, url, 422, "invalid", None)
+    if method == "GET":
+        return [dict(r) for r in dns["records"]]
+    if method == "PUT":
+        rid = tail.strip("/")
+        assert set(body) <= {"type", "name", "value", "ttl", "cloud", "upstream_https", "ip_filter_mode"}, body
+        assert body["type"] == "a" and body["name"] == "bamdad" and len(body["value"]) == 1, body
+        assert body["value"][0]["weight"] == 100                  # the record's other settings are kept
+        for r in dns["records"]:
+            if r["id"] == rid:
+                r["value"] = body["value"]
+        dns["puts"].append(body["value"][0]["ip"])
+        return {}
+    if method == "POST":
+        dns["records"].append(dict(body, id="rec%d" % (len(dns["records"]) + 1)))
+        dns["puts"].append(body["value"][0]["ip"])
+        return {}
+    raise AssertionError((method, url))
+
+
 def fake_call(self, method, url, body=None, idempotent=None, allow_404=False, empty_body=False):
     keys_seen.append(self._key)
+    if "/cdn/4.0/" in url:
+        return fake_dns(method, url, body)
     path = url.split("/regions/ir-thr-ba1")[1]
     parts = path.strip("/").split("/")
     if method == "GET" and path == "/servers":
@@ -929,9 +965,9 @@ print("TOTAL IPS OK")
 # ---- `servers:` one line per server ------------------------------------------------------------------
 sv = m.parse_servers(["bamdad, 185.1.1.10, 893DDA2F-b97d-4d75-8652-4bd7772f15dc", "185.2.2.10 qeysar",
                       "ir-thr-c1, 185.3.3.10"])
-assert sv == [{"ip": "185.1.1.10", "region": "", "name": "bamdad", "server_id": "893dda2f-b97d-4d75-8652-4bd7772f15dc"},
-              {"ip": "185.2.2.10", "region": "", "name": "qeysar", "server_id": ""},
-              {"ip": "185.3.3.10", "region": "ir-thr-c1", "name": "", "server_id": ""}], sv
+assert sv == [{"ip": "185.1.1.10", "region": "", "name": "bamdad", "server_id": "893dda2f-b97d-4d75-8652-4bd7772f15dc", "dns_record": ""},
+              {"ip": "185.2.2.10", "region": "", "name": "qeysar", "server_id": "", "dns_record": ""},
+              {"ip": "185.3.3.10", "region": "ir-thr-c1", "name": "", "server_id": "", "dns_record": ""}], sv
 assert m.parse_servers(["bamdad"]) == []                  # not filled in yet: skipped
 for bad in (["bamdad 1.2.3.4", "simin 1.2.3.4"], ["bamdad 1.2.3.4 x/y"]):
     try:
@@ -943,8 +979,8 @@ tpl2 = m.load_yaml_inputs(os.path.join(repo, "arvin-agent-badip.yaml"))
 assert tpl2.get("SERVERS") is None and "MANAGEMENT_IP" not in tpl2, tpl2      # 5 empty blocks: no server
 # panel region codes, and lines not filled in yet
 assert m.parse_servers(["bamdad, ,", "qeysar, 1.2.3.4", "ir-southwest1-a 5.6.7.8"]) == [
-    {"ip": "1.2.3.4", "region": "", "name": "qeysar", "server_id": ""},
-    {"ip": "5.6.7.8", "region": "ir-southwest1-a", "name": "", "server_id": ""}]
+    {"ip": "1.2.3.4", "region": "", "name": "qeysar", "server_id": "", "dns_record": ""},
+    {"ip": "5.6.7.8", "region": "ir-southwest1-a", "name": "", "server_id": "", "dns_record": ""}]
 assert m.REGION_ALIASES["qeysar"] == "ir-southwest1-a" and m.REGION_ALIASES["forough"] == "ir-thr-fr1"
 try:
     m.parse_servers(["simin, , d1d55623-8ef2-441e-b8f1-61c2db57824b"]); raise SystemExit("accepted")
@@ -1207,3 +1243,65 @@ with contextlib.suppress(m.AbortRun):
     m.check_types(cr)
     raise AssertionError("ping+smtp should be refused")
 print("PING+TCP OK")
+
+
+# ---- DNS rotation: each new IP is kept and put in the A record; the one kept before is removed -----
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
+C = yaml("management_ip: %s\nregion: ir-thr-ba1\nserver_id: srv1\ndns_record: bamdad.r-one.ir\n"
+         "management_ip: \"\"\nregion: ir-thr-fr1\nserver_id: \"\"\ndns_record: \"\"\n" % S1)
+nd, rows0 = len(c1.detached), len(m.load_results())
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "3"]) == 0
+st = m.State(S1)
+kept = st.kept
+assert kept and kept["dns_record"] == "bamdad.r-one.ir", st.data
+assert len(dns["puts"]) == 3 and dns["puts"][-1] == kept["ip"], dns["puts"]
+assert m.ArvanAPI.dns_a_ips(dns["records"][0]) == [kept["ip"]]
+assert len(c1.detached) == nd + 2                          # rounds 1 and 2's IPs removed, round 3's kept
+assert sorted(p["id"] for p in c1.ports) == sorted(["p-mgmt-srv1", kept["port_id"]]), c1.ports
+assert not st.pending and not st.releasing
+# the next run keeps going from the kept IP: it is removed once the record points at a new one
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
+st2 = m.State(S1)
+assert st2.kept["ip"] != kept["ip"] and kept["port_id"] not in [p["id"] for p in c1.ports]
+assert len(c1.detached) == nd + 3
+# plain cleanup leaves the kept IP alone
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["cleanup", "--yes"]) == 0
+assert m.State(S1).kept and len(c1.ports) == 2
+# the record cannot be updated: the round's IP is released as usual and the kept IP stays
+dns["fail"] = True
+k_before = m.State(S1).kept["ip"]
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
+assert m.State(S1).kept["ip"] == k_before and len(c1.ports) == 2
+assert m.ArvanAPI.dns_a_ips(dns["records"][0]) == [k_before]
+dns["fail"] = False
+# --release-kept: the record goes back to the management IP and the kept IP is removed
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["cleanup", "--yes", "--release-kept"]) == 0
+assert not m.State(S1).kept and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+assert m.ArvanAPI.dns_a_ips(dns["records"][0]) == [S1]
+# a record that does not exist yet is created
+dns["records"].clear()
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
+assert dns["records"] and dns["records"][0]["name"] == "bamdad"
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["cleanup", "--yes", "--release-kept"]) == 0
+assert [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+# Ctrl-C during a round: the in-flight IP is released, not kept, and the record is untouched
+puts0 = len(dns["puts"])
+
+
+def stop_now(self, ip, purpose):
+    raise KeyboardInterrupt
+
+
+m.Reachability.cycle = stop_now
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 4
+assert len(dns["puts"]) == puts0 and not m.State(S1).kept and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
+print("DNS ROTATION OK")
