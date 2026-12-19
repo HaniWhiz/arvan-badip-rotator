@@ -209,6 +209,9 @@ DEFAULTS: Dict[str, Any] = {
     # ALLOCATION_SETTLE_SEC: ask again, up to this many requests in all. An IP that a failed
     # request still creates later is found and removed.
     "ADD_IP_ATTEMPTS": 3,
+    # after a run whose last add-public-ip was never confirmed: watch this long for an IP it
+    # may still create, and remove it
+    "LATE_IP_WAIT_SEC": 300,
     "EGRESS_ECHO_URLS": ["https://api.ipify.org", "https://ifconfig.me/ip",
                          "https://icanhazip.com"],
 
@@ -2661,13 +2664,8 @@ class Agent:
         n = 0
         pend = self.state.pending
         if pend and not pend.get("port_id"):         # stopped between the request and its result
-            found = self._find_new_port(pend.get("ports_before") or [])
-            if found:
-                pend.update(ip=found["ip"], port_id=found["port_id"], mac=found["mac"])
-            else:
-                self.state.data["pending"] = None
-                self.state.save()
-                pend = None
+            n += self.sweep_unconfirmed(float(self.cfg["ALLOCATION_SETTLE_SEC"]))
+            pend = None
         if pend and pend.get("port_id"):
             self.log.say("a test IP from an interrupted run is still attached: removing %s" % pend["ip"])
             self.request_release(pend)
@@ -2685,6 +2683,43 @@ class Agent:
             self._release_in_background(p, e.get("rec"), bool(e.get("recorded")))
             n += 1
         return n
+
+    def _orphan_ports(self, ports_before: List[str]) -> List[Dict[str, Any]]:
+        """Public ports that are not the management IP, not the kept IP, not being removed,
+        and not on the server when the unconfirmed add-public-ip was sent: created by it."""
+        prot_ports, prot_ips = self._protected()
+        busy = {(e.get("pend") or {}).get("port_id") for e in self.state.releasing}
+        return [x for x in self.api.public_inventory() if x["port_id"] not in set(ports_before)
+                and x["port_id"] not in prot_ports and x["ip"] not in prot_ips and x["port_id"] not in busy]
+
+    def sweep_unconfirmed(self, wait: float) -> int:
+        """An add-public-ip whose result was never seen (timeout, HTTP 5xx, Ctrl-C): ArvanCloud
+        may still create the IP minutes later, even more than one after repeated requests.
+        Watch for up to `wait` seconds and remove every IP it created; then forget it."""
+        pend = self.state.pending
+        if not pend or pend.get("port_id"):
+            return 0
+        before = pend.get("ports_before") or []
+        self.log.say("  an add-public-ip was not confirmed: watching up to %ds for an IP it may still "
+                     "create, to remove it ..." % int(wait))
+        found = self._wait_for(lambda: self._orphan_ports(before), wait, 10) or []
+        nap(5)                                       # a second late IP right behind the first
+        with contextlib.suppress(AgentError, TransientError):
+            found = self._orphan_ports(before) or found
+        for x in found:
+            ep = {"run_id": pend.get("run_id"), "round": pend.get("round"), "ports_before": before,
+                  "ip": x["ip"], "port_id": x["port_id"], "mac": x.get("mac") or ""}
+            self.log.warning("late_ip_removed", ip=x["ip"], port_id=x["port_id"],
+                             detail="created by an add-public-ip that was not confirmed")
+            with contextlib.suppress(AgentError, TransientError):
+                self.request_release(ep)
+                self._release_in_background(ep, None)
+        with self.state.lock:
+            self.state.data["pending"] = None
+            self.state.save()
+        if not found:
+            self.log.say("  no IP appeared: nothing to remove")
+        return len(found)
 
     def _take_new_port(self, pend: Dict[str, Any], ports_before: List[str]) -> Optional[Dict[str, Any]]:
         """The new port of this round. After a repeated add-public-ip, an earlier request may
@@ -3360,6 +3395,12 @@ class Agent:
                     self._release_in_background(pend, None)
             rc = 4
         finally:
+            pend = self.state.pending
+            if pend and not pend.get("port_id") and not getattr(_TL, "stopping", False):
+                # an add-public-ip that answered with an error / never answered: ArvanCloud may
+                # still create the IP. Watch for it now, so it is not left attached.
+                with shielded(), contextlib.suppress(AgentError, TransientError):
+                    self.sweep_unconfirmed(float(self.cfg["LATE_IP_WAIT_SEC"]))
             self.unprotect_mgmt()
             try:
                 self._wait_background_releases()
