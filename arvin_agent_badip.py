@@ -3828,8 +3828,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             sel = ips
         if not sel:
-            raise AgentError("no management IP: fill in management_ip in one of the server blocks "
-                             "of the YAML file, or use --management-ip")
+            yp = find_yaml(a.config)
+            where = ("read %s: every server block is empty or commented out" % os.path.abspath(yp)
+                     if yp else "no YAML file found: looked for %s in %s, and %s"
+                     % (YAML_SEARCH[0], os.getcwd(), YAML_SEARCH[1]))
+            raise AgentError("no management IP (%s): fill in management_ip in one of the server "
+                             "blocks of the YAML file, or use --management-ip" % where)
         if a.server_id_check and len(ips) > 1:
             raise AgentError("--server-id only works with one management IP; with several, put a "
                              "comma list in server_id (same order) or leave it empty")
