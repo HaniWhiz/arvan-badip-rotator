@@ -203,7 +203,8 @@ DEFAULTS: Dict[str, Any] = {
     "PORT_ACTIVE_TIMEOUT_SEC": 180,
     "RELEASE_TIMEOUT_SEC": 600,       # ArvanCloud can take several minutes to remove an IP
     "RELEASE_RETRY_SEC": 60,          # send the release again this often while the IP is still listed
-    "ALLOCATION_SETTLE_SEC": 60,
+    "ALLOCATION_SETTLE_SEC": 240,     # an unanswered add-public-ip: wait this long for the new port
+    "ADD_IP_TIMEOUT_SEC": 120,        # add-public-ip can take over 30 s in some regions
     "EGRESS_ECHO_URLS": ["https://api.ipify.org", "https://ifconfig.me/ip",
                          "https://icanhazip.com"],
 
@@ -1188,7 +1189,8 @@ class ArvanAPI:
         (as the Terraform provider does); otherwise the given JSON body is sent."""
         url = self.add_public_ip_preview()["url"]
         resp = self.http.request("POST", url, headers=self._headers(), json_body=body,
-                                 idempotent=False, raw_body=None if body is not None else b"")
+                                 idempotent=False, raw_body=None if body is not None else b"",
+                                 timeout=float(self.cfg["ADD_IP_TIMEOUT_SEC"]))
         if 200 <= resp.status < 300:
             return resp.json
         raise ApiError("POST", url, resp.status,
@@ -2737,6 +2739,8 @@ class Agent:
                 new = {"ip": ip4, "port_id": pid,
                        "mac": str(data.get("mac_addr") or data.get("mac_address") or "").lower()}
         if not new:   # reply lost or unparsed: find it by diffing the port list
+            self.log.say("  waiting up to %ss for the new IP to show up in the port list ..."
+                         % cfg["ALLOCATION_SETTLE_SEC"])
             new = self._wait_for(lambda: self._find_new_port(ports_before), cfg["ALLOCATION_SETTLE_SEC"], 5)
         if not new:
             # keep 'pending' (with ports_before): the IP may still show up later, and
