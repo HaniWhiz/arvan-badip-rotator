@@ -118,7 +118,7 @@ parallel: true                    # several management IPs: test all servers at 
 #               a free token from globalping.io raises it: globalping_token: "..." (or $GLOBALPING_TOKEN)
 #   checkhost:  check-host.net nodes in Iran and outside (the old way)
 checker: globalping
-globalping_per_region: 2          # Globalping probes per region outside Iran, in each check
+globalping_per_region: 1          # Globalping probes per region outside Iran, in each check (free limit: 250 results an hour)
 globalping_types: tcp             # outside-Iran check: tcp (port 22), ping, or ping+tcp (twice the probes)
 probe_regions: "iran=ir; europe=de,nl,fr,gb,se,fi,pl,ch,at,cz,es,it,ro; usa=us; asia=sg,jp,hk,in,kr; other=au,br,za,ca,ae,tr"
 probe_per_region: 3

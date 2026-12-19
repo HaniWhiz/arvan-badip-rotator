@@ -1602,7 +1602,7 @@ lg2 = m.EventLog(cg, quiet=True)
 g = m.Globalping(cg, m.Http(cg, lg2), lg2)
 rg = m.GlobalpingReach(cg, g, lg2)
 locs, reg = g.locations()
-assert locs == [{"continent": "EU", "limit": 2}, {"country": "US", "limit": 2}], locs
+assert locs == [{"continent": "EU", "limit": 1}, {"country": "US", "limit": 1}], locs
 r = rg.cycle("5.5.5.5", "test")
 assert r["verdict"] == "REACHABLE" and r["outside_ok"] == 2 and r["by_region"]["usa"]["ok"] == 1, r
 body = gp["posts"][-1]

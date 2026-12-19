@@ -261,7 +261,7 @@ DEFAULTS: Dict[str, Any] = {
     "CHECKER": "globalping",
     "GLOBALPING_BASE": "https://api.globalping.io/v1",
     "GLOBALPING_TOKEN": "",
-    "GLOBALPING_PER_REGION": 2,       # probes per region outside Iran in each check
+    "GLOBALPING_PER_REGION": 1,       # probes per region outside Iran in each check (free limit: 250 an hour)
     "GLOBALPING_TYPES": "tcp",        # outside checks: tcp (port CHECK_PORT), ping, or ping+tcp
     "GLOBALPING_RESULT_WAIT_SEC": 30,
     "LOCAL_PING_COUNT": 3,
