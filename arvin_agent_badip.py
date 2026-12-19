@@ -162,7 +162,7 @@ DEFAULTS: Dict[str, Any] = {
     # (a one-line public key, or a private key with \n for line breaks).
     "SSH_KEY": "",
     "SSH_BIN": "ssh",
-    "SSH_CONNECT_TIMEOUT": 10,
+    "SSH_CONNECT_TIMEOUT": 20,
     # macOS/Linux: one interactive login per server (ssh may ask for a passphrase,
     # a PIN or a touch); every later command reuses that connection for this long.
     "SSH_MASTER_PERSIST_SEC": 1800,
@@ -205,6 +205,10 @@ DEFAULTS: Dict[str, Any] = {
     "RELEASE_RETRY_SEC": 60,          # send the release again this often while the IP is still listed
     "ALLOCATION_SETTLE_SEC": 240,     # an unanswered add-public-ip: wait this long for the new port
     "ADD_IP_TIMEOUT_SEC": 120,        # add-public-ip can take over 30 s in some regions
+    # add-public-ip answered with a server error (HTTP 5xx) and no new IP appeared within
+    # ALLOCATION_SETTLE_SEC: ask again, up to this many requests in all. An IP that a failed
+    # request still creates later is found and removed.
+    "ADD_IP_ATTEMPTS": 3,
     "EGRESS_ECHO_URLS": ["https://api.ipify.org", "https://ifconfig.me/ip",
                          "https://icanhazip.com"],
 
@@ -1789,6 +1793,10 @@ class Ssh:
         print("ssh login to %s (ssh may ask for a passphrase, a PIN or a touch) ..." % target, flush=True)
         if login(True):
             return
+        # a slow first connection ("timed out during banner exchange") is not a key problem
+        print("ssh login did not complete; trying once more ...", flush=True)
+        if login(True):
+            return
         if self.identity:
             print("login with ssh_key failed; trying again the way plain `ssh %s` does ..." % target,
                   flush=True)
@@ -2678,6 +2686,25 @@ class Agent:
             n += 1
         return n
 
+    def _take_new_port(self, pend: Dict[str, Any], ports_before: List[str]) -> Optional[Dict[str, Any]]:
+        """The new port of this round. After a repeated add-public-ip, an earlier request may
+        have created an IP too: every new port is this round's, one is tested and the others
+        are removed at once."""
+        prot_ports, prot_ips = self._protected()
+        new = [x for x in self.api.public_inventory() if x["port_id"] not in set(ports_before)
+               and x["port_id"] not in prot_ports and x["ip"] not in prot_ips]
+        if not new:
+            return None
+        for extra in new[1:]:
+            self.log.warning("extra_ip_removed", ip=extra["ip"], port_id=extra["port_id"],
+                             detail="created by an earlier add-public-ip that answered with an error")
+            ep = {"run_id": pend.get("run_id"), "round": pend.get("round"), "ports_before": ports_before,
+                  "ip": extra["ip"], "port_id": extra["port_id"], "mac": extra.get("mac") or ""}
+            with contextlib.suppress(AgentError, TransientError):
+                self.request_release(ep)
+                self._release_in_background(ep, None, recorded=True)
+        return new[0]
+
     def _find_new_port(self, ports_before: List[str]) -> Optional[Dict[str, Any]]:
         new = [x for x in self.api.public_inventory() if x["port_id"] not in set(ports_before)]
         if len(new) > 1:
@@ -2718,30 +2745,42 @@ class Agent:
         self.state.data["pending"] = pend
         self.state.save()                                   # write-ahead before the billable POST
         # ---- 1) allocate --------------------------------------------------------
-        self.log.info("allocate_request", round=n, firewall_name=cfg.get("FIREWALL_NAME"))
-        data: Any = None
-        try:
-            data = self._allocate_call()
-        except AmbiguousRequestError as exc:
-            self.log.warning("allocate_ambiguous", error=str(exc))
-        except ApiError as exc:
-            if not exc.transient:
-                self.state.data["pending"] = None
-                self.state.save()
-                raise AbortRun("add-public-ip refused: %s" % exc)
-            self.log.warning("allocate_ambiguous", error=str(exc))
+        attempts = max(1, int(cfg["ADD_IP_ATTEMPTS"]))
         new = None
-        if isinstance(data, dict):
-            fixed = [f for f in (data.get("fixed_ips") or []) if isinstance(f, dict)]
-            ip4 = next((f.get("ip_address") for f in fixed if _is_ipv4(f.get("ip_address"))), None)
-            pid = data.get("port_id") or data.get("id")
-            if pid and ip4:
-                new = {"ip": ip4, "port_id": pid,
-                       "mac": str(data.get("mac_addr") or data.get("mac_address") or "").lower()}
-        if not new:   # reply lost or unparsed: find it by diffing the port list
-            self.log.say("  waiting up to %ss for the new IP to show up in the port list ..."
-                         % cfg["ALLOCATION_SETTLE_SEC"])
-            new = self._wait_for(lambda: self._find_new_port(ports_before), cfg["ALLOCATION_SETTLE_SEC"], 5)
+        for attempt in range(1, attempts + 1):
+            self.log.info("allocate_request", round=n, firewall_name=cfg.get("FIREWALL_NAME"),
+                          **({"attempt": "%d/%d" % (attempt, attempts)} if attempt > 1 else {}))
+            data: Any = None
+            server_error = False
+            try:
+                data = self._allocate_call()
+            except AmbiguousRequestError as exc:
+                self.log.warning("allocate_ambiguous", error=str(exc))
+            except ApiError as exc:
+                if not exc.transient:
+                    if attempt == 1:
+                        self.state.data["pending"] = None
+                        self.state.save()
+                    raise AbortRun("add-public-ip refused: %s" % exc)
+                server_error = exc.status >= 500
+                self.log.warning("allocate_ambiguous", error=str(exc))
+            if isinstance(data, dict):
+                fixed = [f for f in (data.get("fixed_ips") or []) if isinstance(f, dict)]
+                ip4 = next((f.get("ip_address") for f in fixed if _is_ipv4(f.get("ip_address"))), None)
+                pid = data.get("port_id") or data.get("id")
+                if pid and ip4:
+                    new = {"ip": ip4, "port_id": pid,
+                           "mac": str(data.get("mac_addr") or data.get("mac_address") or "").lower()}
+            if not new:   # reply lost or unparsed: find it by diffing the port list
+                self.log.say("  waiting up to %ss for the new IP to show up in the port list ..."
+                             % cfg["ALLOCATION_SETTLE_SEC"])
+                new = self._wait_for(lambda: self._take_new_port(pend, ports_before),
+                                     cfg["ALLOCATION_SETTLE_SEC"], 5)
+            if new or not server_error or attempt == attempts:
+                break
+            self.log.warning("allocate_retry", round=n,
+                             detail="ArvanCloud answered with a server error and no IP appeared within "
+                                    "%ss; asking again (%d/%d)" % (cfg["ALLOCATION_SETTLE_SEC"], attempt + 1, attempts))
         if not new:
             # keep 'pending' (with ports_before): the IP may still show up later, and
             # `cleanup` will find and release it by diffing the port list again
@@ -2966,6 +3005,13 @@ class Agent:
                 result[ip] = res
             r["vm"] = result[ip]
             lines.append((fmt % tuple([ip, state] + cells)).rstrip())
+            if mine:
+                fails = [e for e in mine if any(e.get(t) == "fail" for t in targets)]
+                if fails:
+                    t0, t1 = (time.strftime("%H:%M:%S", time.localtime(float(e["t"]))) for e in (fails[0], fails[-1]))
+                    first_seen = time.strftime("%H:%M:%S", time.localtime(float(mine[0]["t"])))
+                    lines.append("%-16s   ping failed in %d of %d tests, between %s and %s (on the VM since %s)"
+                                 % ("", len(fails), len(mine), t0, t1, first_seen))
         lines.append("ON VM no: the address never showed up on the server. ping FAIL from an address that "
                      "is on the VM: the server cannot send from it (routing on the VM, or ArvanCloud's network)")
         text = "\n".join(lines)

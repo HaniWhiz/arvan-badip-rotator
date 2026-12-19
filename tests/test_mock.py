@@ -762,23 +762,23 @@ assert not m.PARALLEL_ACTIVE and not m.STOP.is_set()
 print("PARALLEL STOP OK")
 
 # ---- Ctrl-C between the request for an IP and the API listing it: it is found and released ----------
-orig_find = m.Agent._find_new_port
+orig_find = m.Agent._take_new_port
 state_find = {"n": 0}
 
 
-def slow_find(self, ports_before):
+def slow_find(self, pend, ports_before):
     state_find["n"] += 1
     if state_find["n"] == 1:
         raise KeyboardInterrupt            # Ctrl-C while the script waits for the new IP to be listed
-    return orig_find(self, ports_before)
+    return orig_find(self, pend, ports_before)
 
 
-m.Agent._find_new_port = slow_find
+m.Agent._take_new_port = slow_find
 m.Reachability.cycle = lambda self, ip, purpose: dict(good)
 C = yaml("management_ip: %s\n" % S1)
 nd = len(c1.detached)
 rc = m.main(C + ["test", "--yes", "--rounds", "3"])
-m.Agent._find_new_port = orig_find
+m.Agent._take_new_port = orig_find
 assert rc == 4, rc
 assert len(c1.detached) == nd + 1 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]   # found and released
 assert not m.State(S1).pending
@@ -1369,3 +1369,48 @@ with _ctx2.redirect_stdout(_io2.StringIO()):
 assert "disable --now arvin-ip-watch" in vm_calls[-1][2] and m.State(S1).data["vm_agent"] is False
 m.Ssh.run = saved_ssh_run
 print("VM AGENT OK")
+
+# ---- add-public-ip answers HTTP 500: asked again; an IP the failed request creates late is removed ----
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
+plan = {"mode": "none", "fails": 0, "late": []}
+base_req_500 = m.Http.request
+
+
+def flaky_add(self, method, url, headers=None, json_body=None, idempotent=None, retries=None,
+              timeout=None, raw_body=None):
+    if method == "POST" and "/add-public-ip" in url and plan["fails"] > 0:
+        plan["fails"] -= 1
+        if plan["mode"] == "late":            # the failed request DID create an IP, shown later
+            plan["late"].append(True)
+        return m.HttpResponse(500, {}, b"500 json", url)
+    if method == "POST" and "/add-public-ip" in url and plan["late"]:
+        plan["late"].clear()                   # the late IP from the failed request shows up now
+        base_req_500(self, method, url, headers, json_body, idempotent, retries, timeout, raw_body)
+    return base_req_500(self, method, url, headers, json_body, idempotent, retries, timeout, raw_body)
+
+
+m.Http.request = flaky_add
+C = yaml("management_ip: %s\nallocation_settle_sec: 1\n" % S1)
+# 1) the first request fails and creates nothing: the second one gives the IP
+plan.update(mode="none", fails=1)
+nd = len(c1.detached)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
+assert plan["fails"] == 0 and len(c1.detached) == nd + 1 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+assert not m.State(S1).pending
+# 2) the failed request created an IP after all: two new IPs; one is tested, the other removed
+plan.update(mode="late", fails=1)
+nd = len(c1.detached)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
+assert len(c1.detached) == nd + 2 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"], c1.ports
+# 3) every request fails: the round stops after add_ip_attempts requests, the allocation stays pending
+plan.update(mode="none", fails=10)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 2
+assert plan["fails"] == 7 and m.State(S1).pending
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["cleanup", "--yes"]) == 0
+assert not m.State(S1).pending
+m.Http.request = base_req_500
+print("ADD-IP RETRY OK")
