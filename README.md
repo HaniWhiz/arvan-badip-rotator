@@ -18,7 +18,7 @@ The management IP is never released, and neither is its port or any port that ex
 **`panel` (default).** On ArvanCloud the panel does it: when an IP is added it writes the netplan config and the route on the server, and when the IP is deleted it removes them. While a test IP is attached the **management IP is unusable**, so in this mode the script never uses SSH:
 
 1. Add the IP through the API. If ArvanCloud answers that the server is busy (it may still be removing the previous test IP), the script asks again every 10 s; a refusal creates nothing.
-2. After `new_ip_settle_sec` (20 s), check it from Iran and the other regions in one request. The panel needs a variable time to set up a new IP, and an IP checked too early looks `DOWN` everywhere, so until some node answers the check is repeated every `check_spacing_sec` (20 s). The first check that gets an answer counts as check 1. An IP nobody answers within `ready_wait_sec` (300 s) is `DOWN`.
+2. After `new_ip_settle_sec` (20 s), check it from Iran and the other regions in one request. The panel needs a variable time to set up a new IP, and an IP checked too early looks `DOWN` everywhere, so until some node answers the check is repeated every `check_spacing_sec` (20 s). The first check that gets an answer counts as check 1. An IP nobody answers within `ready_wait_sec` (120 s) is `DOWN`.
 3. Check it again (`checks_per_ip`, 2 checks in all).
 4. Ask ArvanCloud to remove it (`DELETE /ports/{port_id}`, which releases the port's public IP), and **go straight on to the next IP**. The removal can take several minutes; it is confirmed in the background (the request is repeated every `release_retry_sec`), and the result row is written once the IP is gone. The server never holds more than `max_public_ips_per_server` (4) public IPs: if it would, the script waits for a removal to finish. `overlap_release: false` waits for each removal instead.
 5. At the end of the run, wait until every test IP is confirmed removed, then for the management IP to answer again.
@@ -34,10 +34,12 @@ Only the API key is needed. `ssh_user` and `ssh_key` are ignored.
 Give a server block a `dns_record` (for example `bamdad.example.com`, a domain in the panel's CDN section; the same API key is used) and each round becomes:
 
 1. Add a new IP and check it, as above.
-2. Point the record's A value at the new IP (`PUT /cdn/4.0/domains/{zone}/dns-records/{id}`; the record's other settings are kept, and it is created if missing). The script reads the record back to confirm it.
+2. If the new IP is GOOD (`dns_only_good: true`, the default), point the record's A value at it (`PUT /cdn/4.0/domains/{zone}/dns-records/{id}`; the record's other settings are kept, and it is created if missing). The script reads the record back to confirm it.
 3. **Keep** the new IP, and remove the IP the record pointed at before (the one kept by the previous round). The management IP is never removed.
 
-The new IP goes into DNS before the old one is removed, so the name always points at an attached IP. The last IP of a run stays attached and in the record; `status` shows it. `cleanup --yes --release-kept` points the record back at the management IP and removes the kept IP. If the record can't be updated, the round's IP is released as usual and the record is left as it was.
+The new IP goes into DNS before the old one is removed, so the name always points at an attached IP. The last IP of a run stays attached and in the record; `status` shows it. `cleanup --yes --release-kept` points the record back at the management IP and removes the kept IP. If the new IP is not GOOD, or the record can't be updated, the round's IP is released as usual and the record keeps pointing at the IP it had. `dns_only_good: false` puts every new IP in the record, whatever its result.
+
+To find out why an IP comes out `DOWN`, run `test --pause-on-down`: when an IP is `DOWN` the script waits, with the IP still attached, while you look at it in the panel's console (`ip -br addr; ip route; ip rule; sudo tcpdump -ni any icmp`), and releases it when you press Enter.
 
 **`ssh`.** For images where nothing configures the new card: the script does it over SSH, as described below.
 

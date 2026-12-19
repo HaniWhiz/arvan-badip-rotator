@@ -79,6 +79,9 @@ DEFAULTS: Dict[str, Any] = {
     # removed. The last IP of a run stays attached and in the record. Empty = test and release.
     "DNS_RECORD": "",
     "DNS_TTL": 120,                   # used only when the A record has to be created
+    # true: only a GOOD IP goes into the record and is kept; any other IP is released and the
+    # record keeps pointing at the IP it had. false: every new IP goes into the record.
+    "DNS_ONLY_GOOD": True,
     "API_KEY_PREFIX": "Apikey ",
     "API_KEY": "",                    # the key itself OR the path of a file holding it
     "API_KEY_FILE": "",               # old name of API_KEY (value or path accepted)
@@ -124,7 +127,12 @@ DEFAULTS: Dict[str, Any] = {
     # an IP (from Iran and outside Iran at once) is repeated every CHECK_SPACING_SEC until some
     # node answers; that check then counts as check 1. An IP nobody answers within
     # READY_WAIT_SEC is recorded as DOWN (0 = no waiting: the checks run once).
-    "READY_WAIT_SEC": 300,
+    # In real runs a working IP answered the first check (about 45 s after it was added) and a
+    # dead one never answered in 5+ minutes, so 120 s is enough.
+    "READY_WAIT_SEC": 120,
+    # wait for Enter when an IP comes out DOWN, so it can be inspected in the panel's console
+    # before it is released (--pause-on-down; one server at a time)
+    "PAUSE_ON_DOWN": False,
     # panel mode: start the next test IP while ArvanCloud is still removing the previous one
     # (it can take minutes). The removal is confirmed in the background, and the server never
     # holds more than MAX_PUBLIC_IPS_PER_SERVER public IPs. false = wait for each removal.
@@ -2752,6 +2760,11 @@ class Agent:
         the record pointed at before (kept by an earlier round). False if the record could not
         be updated: the round's IP is then released as usual and the record is left as it was."""
         fqdn, ip = self.cfg["DNS_RECORD"], pend["ip"]
+        if self.cfg.get("DNS_ONLY_GOOD") and rec.get("verdict") != "GOOD":
+            self.log.warning("dns_not_updated", record=fqdn, ip=ip, verdict=rec.get("verdict"),
+                             detail="only a GOOD IP goes into the record; it keeps pointing at %s"
+                             % ((self.state.kept or {}).get("ip") or "the IP it had"))
+            return False
         try:
             before = self.api.dns_set_a(fqdn, ip)
         except (AgentError, TransientError) as exc:
@@ -2872,6 +2885,15 @@ class Agent:
             self._record_cycle(rec, first)          # nobody answered within READY_WAIT_SEC: DOWN
             if cfg["DOWN_PING_CHECK"]:
                 self._diagnose_down(pend, rec)
+            if cfg.get("PAUSE_ON_DOWN") and sys.stdin.isatty():
+                self.log.say(
+                    "\n  PAUSED: %s (port %s, MAC %s) is attached but answers nobody.\n"
+                    "  Open the server's console in the panel and run:\n"
+                    "    ip -br addr; ip route; ip rule; sudo tcpdump -ni any icmp or port 22\n"
+                    "  (then ping %s from anywhere and watch tcpdump). Press Enter to release it and go on ..."
+                    % (ip, pend.get("port_id"), pend.get("mac"), ip))
+                with contextlib.suppress(EOFError):
+                    input()
             return
         for i in range(int(cfg["CHECKS_PER_IP"])):
             self.guard_beat()
@@ -3462,6 +3484,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--check-port", type=int)
     p.add_argument("--no-baseline", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--pause-on-down", action="store_true",
+                   help="when an IP is DOWN, wait for Enter before releasing it (to inspect it in the console)")
     p.add_argument("--sequential", action="store_true",
                    help="several management IPs: test one server after another, not all at once")
     p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
@@ -3479,7 +3503,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     a = ap.parse_args(argv)
     a.server_id_check = bool(getattr(a, "server_id", None))
     for name in ("server_id", "management_ip", "rounds", "checks_per_ip", "check_type", "check_port",
-                 "no_baseline", "dry_run", "sequential", "yes", "bad", "good", "last", "ips", "release_kept"):
+                 "no_baseline", "dry_run", "sequential", "yes", "bad", "good", "last", "ips", "release_kept",
+                 "pause_on_down"):
         if not hasattr(a, name):
             setattr(a, name, None)
     if not a.cmd:
@@ -3493,7 +3518,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "test":
         ov.update(ROUNDS=a.rounds, TOTAL_IPS=a.ips, CHECKS_PER_IP=a.checks_per_ip, CHECK_TYPE=a.check_type,
                   CHECK_PORT=a.check_port, BASELINE_CHECK=False if a.no_baseline else None,
-                  PARALLEL=False if a.sequential else None)
+                  PARALLEL=False if (a.sequential or a.pause_on_down) else None,
+                  PAUSE_ON_DOWN=True if a.pause_on_down else None)
     if a.cmd == "init":
         ov["SERVER_ID"] = a.server_id
         ov["MANAGEMENT_IP"] = a.management_ip

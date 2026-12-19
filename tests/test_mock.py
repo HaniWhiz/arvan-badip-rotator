@@ -621,7 +621,7 @@ up.update(after=10 ** 6, cycles=0)
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
 last = m.load_results()[-1]
 assert last["ready"] is False and last["verdict"] == "DOWN" and last["released"] is True, last
-assert up["cycles"] == 300 // 20 + 1 and len(last["cycles"]) == 1, (up, last)
+assert up["cycles"] == 120 // 20 + 1 and len(last["cycles"]) == 1, (up, last)
 # 5) ready_wait_sec: 0 turns the wait off: the checks run once each
 up.update(after=0, cycles=0)
 assert m.main(yaml("management_ip: %s\nready_wait_sec: 0\n" % S1) + ["test", "--yes", "--rounds", "1"]) == 0
@@ -1270,6 +1270,16 @@ assert len(c1.detached) == nd + 3
 with _ctx2.redirect_stdout(_io2.StringIO()):
     assert m.main(C + ["cleanup", "--yes"]) == 0
 assert m.State(S1).kept and len(c1.ports) == 2
+# a BAD IP is not put in the record: it is released and the record stays on the kept (GOOD) IP
+bad_cycle = dict(good, verdict="BLOCKED", ok=0, fail=5,
+                 by_region={"iran": {"ok": 0, "fail": 5, "unknown": 0}, "europe": {"ok": 3, "fail": 0, "unknown": 0}})
+m.Reachability.cycle = lambda self, ip, purpose: dict(bad_cycle)
+k_good, puts0, nd = m.State(S1).kept["ip"], len(dns["puts"]), len(c1.detached)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "2"]) == 0
+assert m.State(S1).kept["ip"] == k_good and len(dns["puts"]) == puts0 and len(c1.detached) == nd + 2
+assert m.ArvanAPI.dns_a_ips(dns["records"][0]) == [k_good] and len(c1.ports) == 2
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
 # the record cannot be updated: the round's IP is released as usual and the kept IP stays
 dns["fail"] = True
 k_before = m.State(S1).kept["ip"]
