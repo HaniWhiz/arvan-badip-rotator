@@ -1404,13 +1404,39 @@ nd = len(c1.detached)
 with _ctx2.redirect_stdout(_io2.StringIO()):
     assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
 assert len(c1.detached) == nd + 2 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"], c1.ports
-# 3) every request fails: the round stops after add_ip_attempts requests, the allocation stays pending
+# 3) every request fails and nothing is created: the round stops after add_ip_attempts requests; the
+#    end of the run watches for late IPs, finds none, and forgets the request
+C = yaml("management_ip: %s\nallocation_settle_sec: 1\nlate_ip_wait_sec: 1\n" % S1)
 plan.update(mode="none", fails=10)
 with _ctx2.redirect_stdout(_io2.StringIO()):
     assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 2
-assert plan["fails"] == 7 and m.State(S1).pending
+assert plan["fails"] == 7 and not m.State(S1).pending and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+# 4) every request fails, but ArvanCloud creates two IPs late: the end of the run removes both
+orig_sweep = m.Agent.sweep_unconfirmed
+
+
+def late_two(self, wait):
+    for k in (91, 92):
+        c1.ports.append({"id": "p-srv1-late%d" % k, "ips": ["185.1.1.%d" % k], "mac_address": "cc:%d" % k})
+    return orig_sweep(self, wait)
+
+
+m.Agent.sweep_unconfirmed = late_two
+plan.update(mode="none", fails=10)
+nd = len(c1.detached)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    m.main(C + ["test", "--yes", "--rounds", "1"])
+m.Agent.sweep_unconfirmed = orig_sweep
+assert len(c1.detached) == nd + 2 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"], c1.ports
+assert not m.State(S1).pending and not m.State(S1).releasing
+# 5) a pending request left by an earlier run: cleanup finds BOTH late IPs and removes them
+st = m.State(S1)
+st.data["pending"] = {"run_id": "x", "round": 1, "ports_before": ["p-mgmt-srv1"]}
+st.save()
+for k in (93, 94):
+    c1.ports.append({"id": "p-srv1-late%d" % k, "ips": ["185.1.1.%d" % k], "mac_address": "cc:%d" % k})
 with _ctx2.redirect_stdout(_io2.StringIO()):
     assert m.main(C + ["cleanup", "--yes"]) == 0
-assert not m.State(S1).pending
+assert [p["id"] for p in c1.ports] == ["p-mgmt-srv1"] and not m.State(S1).pending
 m.Http.request = base_req_500
 print("ADD-IP RETRY OK")
