@@ -191,7 +191,8 @@ DEFAULTS: Dict[str, Any] = {
 
     # ---- Iran reachability (check-host.net) ----------------------------------
     "CHECKHOST_BASE": "https://check-host.net",
-    "CHECK_TYPE": "tcp",              # tcp | ping | http
+    "CHECK_TYPE": "ping+tcp",         # tcp | ping | http, or several joined by "+": a node reaches
+                                      # the IP if ANY of them gets an answer (one request per type)
     "CHECK_PORT": 22,                 # sshd listens on every address already
     "CHECK_HTTP_PATH": "/",
     "PROBE_NODES": [],
@@ -215,7 +216,7 @@ DEFAULTS: Dict[str, Any] = {
     # One server alone sends one request per CHECK_SPACING_SEC. Servers tested at the same
     # time interleave, up to one request per CHECKHOST_MIN_SPACING_SEC.
     "CHECK_SPACING_SEC": 20,
-    "CHECKHOST_MIN_SPACING_SEC": 10,
+    "CHECKHOST_MIN_SPACING_SEC": 15,
     "CHECKHOST_MAX_SPACING_SEC": 60,
     "CHECKHOST_RESULT_WAIT_SEC": 30,
     "CHECKHOST_RESULT_POLL_SEC": 3,
@@ -1266,6 +1267,31 @@ class CheckHostLimit(TransientError):
     pass
 
 
+CHECK_TYPES = ("tcp", "ping", "http")
+
+
+def check_types(cfg: Dict[str, Any]) -> List[str]:
+    """CHECK_TYPE as a list: "ping+tcp" -> ["ping", "tcp"]."""
+    out = [t.strip().lower() for t in re.split(r"[+,\s]+", str(cfg.get("CHECK_TYPE") or "")) if t.strip()]
+    bad = [t for t in out if t not in CHECK_TYPES]
+    if not out or bad:
+        raise AbortRun("CHECK_TYPE must be tcp, ping or http, or several joined by + (e.g. ping+tcp); got %r"
+                       % cfg.get("CHECK_TYPE"))
+    return list(dict.fromkeys(out))
+
+
+def checks_a_port(cfg: Dict[str, Any]) -> bool:
+    return any(t in ("tcp", "http") for t in check_types(cfg))
+
+
+def merge_node_results(parts: List[Tuple[str, str, str]]) -> Tuple[str, str]:
+    """One node's results for several check types [(type, v, detail)] -> (v, detail):
+    ok if ANY type got an answer, fail if none did and at least one failed, else unknown."""
+    vs = [v for _t, v, _d in parts]
+    v = "ok" if "ok" in vs else "fail" if "fail" in vs else "unknown"
+    return v, "; ".join("%s: %s" % (t, d) for t, _v, d in parts)
+
+
 def classify_node_result(ctype: str, value: Any) -> Tuple[str, str]:
     """One node's raw check-host result -> ('ok'|'fail'|'unknown', detail)."""
     if value is None:
@@ -1426,8 +1452,8 @@ class Reachability:
     def __init__(self, cfg: Dict[str, Any], ch: CheckHost, log: EventLog):
         self.cfg, self.ch, self.log = cfg, ch, log
 
-    def target(self, ip: str) -> str:
-        t, port = self.cfg["CHECK_TYPE"], int(self.cfg["CHECK_PORT"])
+    def target(self, ip: str, t: Optional[str] = None) -> str:
+        t, port = t or check_types(self.cfg)[0], int(self.cfg["CHECK_PORT"])
         if t == "tcp":
             return "%s:%d" % (ip, port)
         if t == "http":
@@ -1435,9 +1461,8 @@ class Reachability:
         return ip
 
     def cycle(self, ip: str, purpose: str) -> Dict[str, Any]:
-        ctype = self.cfg["CHECK_TYPE"]
-        if ctype not in ("tcp", "ping", "http"):
-            raise AbortRun("CHECK_TYPE must be tcp, ping or http")
+        types = check_types(self.cfg)
+        ctype = "+".join(types)
         probes = self.ch.probe_nodes()                       # the Iranian group
         region_of: Dict[str, str] = {n: "iran" for n in probes}
         per = int(self.cfg["PROBE_PER_REGION"])
@@ -1452,10 +1477,19 @@ class Reachability:
                 if n not in probes:
                     region_of[n] = "control"
                     others.append(n)
-        raw, accepted, link = self.ch.run(ctype, self.target(ip), probes + others)
+        # one check-host request per type; a node reaches the IP if any type got an answer
+        results: Dict[str, List[Tuple[str, str, str]]] = {}
+        links: List[str] = []
+        for t in types:
+            raw, accepted, lk = self.ch.run(t, self.target(ip, t), probes + others)
+            links.append(lk)
+            for n in accepted:
+                v, d = classify_node_result(t, raw.get(n))
+                results.setdefault(n, []).append((t, v, d))
+        link = " ".join(x for x in links if x)
         per_node = {}
-        for n in accepted:
-            v, d = classify_node_result(ctype, raw.get(n))
+        for n, parts in results.items():
+            v, d = merge_node_results(parts)
             per_node[n] = {"v": v, "d": d, "probe": n in probes, "region": region_of.get(n, "?")}
         by_region: Dict[str, Dict[str, int]] = {}
         for x in per_node.values():
@@ -1468,7 +1502,8 @@ class Reachability:
         unknown = [n for n in probes if n not in ok and n not in fail]
         ctl_ok = sum(1 for x in ctl.values() if x["v"] == "ok")
         ctl_concl = sum(1 for x in ctl.values() if x["v"] in ("ok", "fail"))
-        res: Dict[str, Any] = {"purpose": purpose, "ip": ip, "type": ctype, "target": self.target(ip),
+        res: Dict[str, Any] = {"purpose": purpose, "ip": ip, "type": ctype,
+                               "target": " ".join(self.target(ip, t) for t in types),
                                "link": link, "ok": len(ok), "fail": len(fail), "unknown": len(unknown),
                                "control_ok": ctl_ok, "outside_ok": ctl_ok, "outside_fail": ctl_concl - ctl_ok,
                                "nodes": per_node, "by_region": by_region}
@@ -2262,7 +2297,7 @@ class Agent:
             p = self.ssh.run("command -v ip; command -v curl || command -v wget", check=False)
             tools = p.stdout.split()
             row(len(tools) >= 2, "remote tools (ip, curl)", " ".join(tools) or "missing")
-            if cfg["CHECK_TYPE"] in ("tcp", "http"):
+            if checks_a_port(cfg):
                 p = self.ssh.run("ss -ltnH 2>/dev/null || netstat -ltn", check=False)
                 port = int(cfg["CHECK_PORT"])
                 wild = any(re.search(r"(^|\s)(0\.0\.0\.0|\*|\[::\]|::):%d\s" % port, l + " ")
@@ -2674,7 +2709,7 @@ class Agent:
         else:
             self._ssh_configure(pend, rec, port)
         # ---- informational: TCP from this Mac ----------------------------------------
-        if cfg["CHECK_TYPE"] in ("tcp", "http"):
+        if checks_a_port(cfg):
             try:
                 with socket.create_connection((ip, int(cfg["CHECK_PORT"])), timeout=5):
                     rec["from_mac_tcp"] = True
@@ -2846,7 +2881,7 @@ class Agent:
             out.append(p.stdout + (("\n[stderr]\n" + p.stderr) if p.stderr.strip() else ""))
         except AgentError as exc:
             out.append("could not collect from the VM: %s" % exc)
-        if cfg["CHECK_TYPE"] != "ping":             # does ICMP get through when TCP does not?
+        if "ping" not in check_types(cfg):          # does ICMP get through when TCP does not?
             saved = cfg["CHECK_TYPE"]
             try:
                 cfg["CHECK_TYPE"] = "ping"
@@ -2989,7 +3024,7 @@ class Agent:
             print("     " + TESTIP_UP_SH.strip().replace("\n", "\n     "))
         print("  3. %d check-host %s cycle(s) to <NEW_IP>%s from: %s"
               % (int(self.cfg["CHECKS_PER_IP"]), self.cfg["CHECK_TYPE"],
-                 "" if self.cfg["CHECK_TYPE"] == "ping" else ":%s" % self.cfg["CHECK_PORT"],
+                 ":%s" % self.cfg["CHECK_PORT"] if checks_a_port(self.cfg) else "",
                  ", ".join(n.split(".")[0] for n in self.ch.probe_nodes())))
         print("  4. %s %s%s, then wait until the port is gone"
               % (d["method"], d["url"], " " + json.dumps(d["body"]) if d["body"] is not None else ""))
@@ -3254,7 +3289,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--rounds", type=int, help="test IPs per server")
     p.add_argument("--ips", type=int, help="test IPs in total, shared by all servers (overrides --rounds)")
     p.add_argument("--checks-per-ip", type=int)
-    p.add_argument("--check-type", choices=["tcp", "ping", "http"])
+    p.add_argument("--check-type", help="tcp, ping, http, or several joined by + (default ping+tcp)")
     p.add_argument("--check-port", type=int)
     p.add_argument("--no-baseline", action="store_true")
     p.add_argument("--dry-run", action="store_true")

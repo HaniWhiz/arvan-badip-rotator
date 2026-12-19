@@ -768,7 +768,7 @@ def ch_http(self, method, url, headers=None, json_body=None, idempotent=None, re
 
 m.Http.request = ch_http
 cp = m.server_config(m.load_config({}, None), S1, 0, 1)
-assert cp["CHECKHOST_MIN_SPACING_SEC"] == 10 and cp["CHECK_SPACING_SEC"] == 20
+assert cp["CHECKHOST_MIN_SPACING_SEC"] == 15 and cp["CHECK_SPACING_SEC"] == 20
 m.CheckHost.spacing = None
 lg = m.EventLog(cp, quiet=True)
 ch_a, ch_b = m.CheckHost(cp, m.Http(cp, lg), lg), m.CheckHost(cp, m.Http(cp, lg), lg)     # two servers
@@ -776,7 +776,7 @@ m.CheckHost.last_submit = 0.0
 ch_a.submit("tcp", "1.1.1.1:22", ["ir1"])
 assert naps == []                                     # the first request goes out at once
 ch_b.submit("tcp", "2.2.2.2:22", ["ir1"])             # another server, right after it
-assert len(naps) == 1 and 9 <= naps[0] <= 10, naps    # it waits its turn in the shared queue
+assert len(naps) == 1 and 14 <= naps[0] <= 15, naps   # it waits its turn in the shared queue
 assert 0 < ch_a.last_own_submit <= ch_b.last_own_submit
 # check-host answers "limit exceeded": the queue backs off for 2 minutes, for every server
 naps.clear()
@@ -784,7 +784,7 @@ replies[:] = [{"error": "limit_exceeded"}]
 m.CheckHost.last_submit = 0.0
 ch_a.run("tcp", "1.1.1.1:22", ["ir1"])
 assert any(119 <= x <= 120 for x in naps), naps
-assert m.CheckHost.spacing == 20                      # and the queue is slower from now on
+assert m.CheckHost.spacing == 30                      # and the queue is slower from now on
 replies[:] = [{"error": "limit_exceeded"}, {"error": "limit_exceeded"}]
 with contextlib.suppress(m.InconclusiveError):
     ch_a.run("tcp", "1.1.1.1:22", ["ir1"])
@@ -1153,3 +1153,57 @@ assert len(c1.detached) == nd + 1 and len(legacy_calls) == nl + 1      # 404 + s
 assert [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
 NO_DELETE_PORTS = False
 print("DELETE PORT OK")
+
+# ---- ping+tcp: a node reaches the IP if either ping or TCP gets an answer ---------------------------
+PING_OK = [[["OK", 0.05]]]
+PING_FAIL = [[["TIMEOUT", 3.0]]]
+TCP_OK = [{"time": 0.05, "address": "x"}]
+TCP_FAIL = [{"error": "Connection timed out"}]
+cr = m.server_config(m.load_config({}, None), S1, 0, 1)
+cr.update(PROBE_NODES=["ir1", "ir2", "ir3"], PROBE_REGIONS={}, CONTROL_NODES=["de1", "nl1", "fi1"],
+          IRAN_CONTROL_TARGET="")
+assert m.check_types(cr) == ["ping", "tcp"]
+lgr = m.EventLog(cr, quiet=True)
+
+
+class FakeCH:
+    def __init__(self, answers):
+        self.answers, self.sent = answers, []
+
+    def probe_nodes(self):
+        return list(cr["PROBE_NODES"])
+
+    def control_nodes(self):
+        return list(cr["CONTROL_NODES"])
+
+    def region_nodes(self, codes, per):
+        return []
+
+    def run(self, t, host, nodes):
+        self.sent.append((t, host))
+        return {n: self.answers[t](n) for n in nodes}, list(nodes), "link-" + t
+
+
+def verdict(ping, tcp):
+    ch = FakeCH({"ping": ping, "tcp": tcp})
+    r = ORIG_CYCLE(m.Reachability(cr, ch, lgr), "188.1.1.1", "test")
+    assert [t for t, _ in ch.sent] == ["ping", "tcp"] and ("tcp", "188.1.1.1:22") in ch.sent, ch.sent
+    return r["verdict"]
+
+
+iran = lambda n: n.startswith("ir")                                   # noqa: E731
+# ICMP filtered outside Iran, but TCP answers everywhere: reachable, not "Iran only"
+assert verdict(lambda n: PING_OK if iran(n) else PING_FAIL, lambda n: TCP_OK) == m.REACHABLE
+# port 22 filtered, ping answers everywhere: reachable, not DOWN
+assert verdict(lambda n: PING_OK, lambda n: TCP_FAIL) == m.REACHABLE
+# only Iran answers either: Iran only
+assert verdict(lambda n: PING_OK if iran(n) else PING_FAIL, lambda n: TCP_FAIL) == m.IRAN_ONLY
+# nothing answers anything: DOWN
+assert verdict(lambda n: PING_FAIL, lambda n: TCP_FAIL) == m.DOWN
+cr["CHECK_TYPE"] = "tcp"
+assert m.check_types(cr) == ["tcp"]
+cr["CHECK_TYPE"] = "ping+smtp"
+with contextlib.suppress(m.AbortRun):
+    m.check_types(cr)
+    raise AssertionError("ping+smtp should be refused")
+print("PING+TCP OK")
