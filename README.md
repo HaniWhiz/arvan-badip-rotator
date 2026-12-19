@@ -17,6 +17,7 @@ By default (`checker: globalping`) check-host.net is not used:
 
 - **Iran:** this computer pings the new IP and opens a TCP connection to port 22, over your own Iranian internet line. **Turn any VPN off**, or the Iran result is wrong. Only a completed connection counts; a refused one does not, since filters inject resets.
 - **Outside Iran:** [Globalping](https://globalping.io) probes in the `probe_regions` outside Iran (`globalping_per_region` each, 2) run a TCP check to port 22 (`globalping_types`: `tcp`, `ping` or `ping+tcp`). No account is needed. The free limit is 250 probe results an hour; when it is used up, the script waits for the reset. A free token from globalping.io (`globalping_token`, or `$GLOBALPING_TOKEN`) raises the limit.
+- Before a run, the script opens a TCP connection to a closed port (`local_guard_port`, 1) of the management IP. If that succeeds, a VPN or proxy on this computer (e.g. TUN mode) answers connections itself, and the run stops before taking any IP. A VPN with a rule that sends Iranian addresses direct (`geoip:ir -> direct`) passes this check.
 - The verdicts are the same: GOOD = reached from Iran and from outside; BAD = Iran only, or blocked in Iran.
 - If the Globalping API fails (HTTP 5xx or no answer), the script waits the same way it did for check-host.net (below), up to `checkhost_down_max_wait_sec`.
 - `checker: checkhost` uses check-host.net nodes as before.

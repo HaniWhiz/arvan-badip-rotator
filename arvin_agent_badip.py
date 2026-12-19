@@ -265,6 +265,10 @@ DEFAULTS: Dict[str, Any] = {
     "GLOBALPING_TYPES": "tcp",        # outside checks: tcp (port CHECK_PORT), ping, or ping+tcp
     "GLOBALPING_RESULT_WAIT_SEC": 30,
     "LOCAL_PING_COUNT": 3,
+    # Before a run: a TCP connection from this computer to this (closed) port of the management IP
+    # must NOT succeed. If it does, a VPN / proxy on this computer answers connections itself, and
+    # every "Iran" result would be wrong. 0 turns the guard off.
+    "LOCAL_GUARD_PORT": 1,
     "CHECKHOST_DOWN_RETRY_SEC": 30,
     "CHECKHOST_DOWN_RETRY_MAX_SEC": 120,
     "CHECKHOST_DOWN_MAX_WAIT_SEC": 1800,
@@ -1967,10 +1971,30 @@ def local_reach(ip: str, port: int, kinds: List[str], count: int = 3) -> Tuple[s
     return ("ok" if good else "fail"), ", ".join("%s %s" % (k, "ok" if ok else "no answer") for k, ok in parts)
 
 
+def local_path_intercepted(ip: str, port: int) -> bool:
+    """True when a TCP connection to a closed port of `ip` succeeds: something on this computer
+    (a VPN in TUN mode, a transparent proxy) accepts connections instead of the real host."""
+    try:
+        with socket.create_connection((ip, port), timeout=5):
+            return True
+    except OSError:
+        return False
+
+
 class GlobalpingReach(Reachability):
     """Iran = this computer; outside Iran = Globalping probes. Same result format and verdicts."""
+    guard_ok = False
 
     def preflight(self, ip: str) -> None:
+        port = int(self.cfg.get("LOCAL_GUARD_PORT") or 0)
+        if port and not self.guard_ok:
+            if local_path_intercepted(ip, port):
+                raise AbortRun(
+                    "a VPN or proxy on this computer answers connections itself (a TCP connection to "
+                    "the closed port %s:%d succeeded), so the Iran check from this computer would be "
+                    "wrong. Turn the VPN off, or let it send Iranian addresses direct (e.g. a "
+                    "geoip:ir -> direct rule), and run again. No IP was taken." % (ip, port))
+            GlobalpingReach.guard_ok = True
         self.ch.ensure_up("ping", ip, [], "no new IP is taken until it answers again")
 
     def cycle(self, ip: str, purpose: str) -> Dict[str, Any]:
