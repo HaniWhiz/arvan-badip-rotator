@@ -2581,10 +2581,34 @@ echo down
 # management is unusable; the script reads the log afterwards over ssh.
 VM_AGENT_LOG = "/var/log/arvin-ip-watch.jsonl"
 VM_AGENT_SH = r"""#!/bin/sh
-# arvin-agent-badip VM agent: ping TARGETS from each public IPv4 of this server (except the
-# management IP) when it appears, then every EVERY seconds; one JSON line per test in LOG.
+# arvin-agent-badip VM agent.
+# 1) Source routing: every public IPv4 answers through its own interface and gateway. With
+#    several NICs, DHCP gives each one a default route of the same metric and the replies of all
+#    IPs leave through the first one, where ArvanCloud's anti-spoofing drops them: only one IP
+#    works. Each IP gets table 1000+ifindex (its subnet + its default) and "from IP lookup it".
+# 2) Ping TARGETS from each public IPv4 (except the management IP) when it appears, then every
+#    EVERY seconds; one JSON line per test in LOG.
 MIP="__MIP__"; LOG="__LOG__"; TARGETS="__TARGETS__"; EVERY=__EVERY__
+srcroute() {
+  have=""
+  for pair in $(ip -4 -o addr show scope global | awk '{print $2"|"$4}'); do
+    dev=${pair%%|*}; cidr=${pair#*|}; ip=${cidr%%/*}
+    gw=$(ip -4 route show default dev "$dev" | awk '{print $3; exit}')
+    [ -n "$gw" ] || continue
+    idx=$(cat /sys/class/net/"$dev"/ifindex 2>/dev/null) || continue
+    tbl=$((1000 + idx))
+    net=$(ip -4 route show dev "$dev" proto kernel scope link | awk '{print $1; exit}')
+    [ -n "$net" ] && ip route replace "$net" dev "$dev" src "$ip" table "$tbl" 2>/dev/null
+    ip route replace default via "$gw" dev "$dev" src "$ip" table "$tbl" 2>/dev/null
+    ip rule show | grep -q "from $ip lookup $tbl\b" || ip rule add from "$ip" lookup "$tbl" priority "$tbl"
+    have="$have $ip "
+  done
+  ip rule show | awk -F'[: \t]+' '$1>=1000 && $1<2000 && $2=="from" {print $1, $3}' | while read -r prio src; do
+    case "$have" in *" $src "*) ;; *) ip rule del priority "$prio" 2>/dev/null; ip route flush table "$prio" 2>/dev/null;; esac
+  done
+}
 while :; do
+  srcroute
   now=$(date +%s)
   for pair in $(ip -4 -o addr show scope global | awk '{print $2"|"$4}'); do
     dev=${pair%%|*}; ip=${pair#*|}; ip=${ip%%/*}
@@ -2609,7 +2633,7 @@ while :; do
 done
 """
 VM_AGENT_UNIT = """[Unit]
-Description=arvin-agent-badip: ping 1.1.1.1 and 8.8.8.8 from each new public IP
+Description=arvin-agent-badip: source routing for each public IP, and pings from each new one
 After=network-online.target
 
 [Service]
