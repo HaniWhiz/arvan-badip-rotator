@@ -222,7 +222,9 @@ def fake_cycle(self, ip, purpose):
 
 ORIG_CYCLE, ORIG_PROBE = m.Reachability.cycle, m.CheckHost.probe_nodes
 ORIG_RUN, ORIG_SUBMIT = m.CheckHost.run, m.CheckHost.submit
+ORIG_PREFLIGHT = m.Reachability.preflight
 m.Reachability.cycle = fake_cycle
+m.Reachability.preflight = lambda self, ip: None      # check-host.net is up (tested at the end)
 m.CheckHost.probe_nodes = lambda self: ["ir1", "ir2", "ir3"]
 
 y = os.path.join(home, "in.yaml")
@@ -1440,3 +1442,119 @@ with _ctx2.redirect_stdout(_io2.StringIO()):
 assert [p["id"] for p in c1.ports] == ["p-mgmt-srv1"] and not m.State(S1).pending
 m.Http.request = base_req_500
 print("ADD-IP RETRY OK")
+
+# ---- check-host.net itself fails (HTTP 500 page / no answer): wait, do not use up IPs ---------------
+PAGE_500 = (b'<!DOCTYPE html>\n<html lang="en" class="dark:bg-neutral-900"><head><title>Server Error</title>'
+            b'</head><body><h1>500 | Server Error</h1></body></html>')
+assert m._answer_text(m.HttpResponse(500, {}, PAGE_500, "u")) == "HTTP 500 (Server Error: 500 | Server Error)"
+assert m._net_error(m.TransientError("GET https://check-host.net/check-ping network error: The read "
+                                     "operation timed out")) == "no answer (The read operation timed out)"
+OK_SUBMIT = json.dumps({"ok": 1, "request_id": "r1", "permanent_link": "l", "nodes": {"ir1": []}}).encode()
+chs = {"ok_first": 0, "down": 0, "timeouts": 0, "bad_node": False, "sent": []}
+base_req_ch, saved_nodes = m.Http.request, m.CheckHost.nodes
+
+
+def ch_outage(self, method, url, headers=None, json_body=None, idempotent=None, retries=None, timeout=None,
+              raw_body=None):
+    if url.startswith("https://check-host.net/check-result/"):
+        return m.HttpResponse(200, {}, json.dumps({"ir1": [{"time": 0.1, "address": "x"}]}).encode(), url)
+    if url.startswith("https://check-host.net/check-"):
+        chs["sent"].append(url)
+        if chs["bad_node"]:                       # fails only when asked for particular nodes
+            return m.HttpResponse(500 if "node=" in url else 200, {}, PAGE_500 if "node=" in url else OK_SUBMIT, url)
+        if chs["ok_first"] > 0:
+            chs["ok_first"] -= 1
+        elif chs["timeouts"] > 0:
+            chs["timeouts"] -= 1
+            raise m.TransientError("GET %s network error: The read operation timed out" % url)
+        elif chs["down"] > 0:
+            chs["down"] -= 1
+            return m.HttpResponse(500, {}, PAGE_500, url)
+        return m.HttpResponse(200, {}, OK_SUBMIT, url)
+    return base_req_ch(self, method, url, headers, json_body, idempotent, retries, timeout, raw_body)
+
+
+def events(name):
+    out = []
+    for root, _dirs, files in os.walk(home):
+        if "events.jsonl" in files:
+            with open(os.path.join(root, "events.jsonl")) as fh:
+                out += [e for e in map(json.loads, fh) if e.get("event") == name]
+    return out
+
+
+m.Http.request = ch_outage
+m.CheckHost.nodes = lambda self: {}
+m.CheckHost.spacing = m.CheckHost.down_since = None
+cfo = m.server_config(m.load_config({}, None), S1, 0, 1)
+assert cfo["CHECKHOST_DOWN_RETRY_SEC"] == 30 and cfo["CHECKHOST_DOWN_MAX_WAIT_SEC"] == 1800
+lgo = m.EventLog(cfo, quiet=True)
+# 1) no answer, then HTTP 500, then it works: the same check is sent again; waits 30 s, then 60 s
+naps.clear()
+m.nap = lambda sec: naps.append(float(sec))
+cho = m.CheckHost(cfo, m.Http(cfo, lgo), lgo)
+nd0, nb0 = len(events("checkhost_down")), len(events("checkhost_back"))
+chs.update(timeouts=1, down=2, sent=[])
+raw, acc, _lk = cho.run("tcp", "1.2.3.4:22", ["ir1"])
+assert acc == ["ir1"] and raw["ir1"][0]["time"] == 0.1
+assert 30.0 in naps and 60.0 in naps and cho.waited >= 90, (naps, cho.waited)
+assert len(chs["sent"]) == 4 and "max_nodes=3" in chs["sent"][1], chs["sent"]   # one diagnosis request
+down = events("checkhost_down")[nd0:]
+assert len(down) == 1 and "no answer" in down[0]["error"] and "fails too" in down[0]["why"], down
+assert len(events("checkhost_back")) == nb0 + 1 and m.CheckHost.down_since is None and cho._retry is None
+# 2) it fails only when asked for our nodes: the diagnosis says so
+chs.update(bad_node=True)
+assert "WITHOUT a node list works" in cho._diagnose("1.2.3.4")
+chs.update(bad_node=False)
+# 3) failing for longer than checkhost_down_max_wait_sec: the run stops
+cho0 = m.CheckHost(dict(cfo, CHECKHOST_DOWN_MAX_WAIT_SEC=0), m.Http(cfo, lgo), lgo)
+chs.update(down=99)
+try:
+    cho0.run("tcp", "1.2.3.4:22", ["ir1"])
+    raise AssertionError("no abort")
+except m.AbortRun as exc:
+    assert "check-host.net has not worked" in str(exc) and "HTTP 500 (Server Error" in str(exc), exc
+m.nap = real_nap
+m.CheckHost.down_since = None
+# 4) a whole run while check-host.net is down from the start: no IP is taken at all
+m.Reachability.preflight = ORIG_PREFLIGHT
+
+
+def ch_cycle(self, ip, purpose):                      # a check that really goes through CheckHost.run
+    self.ch.run("tcp", ip + ":22", ["ir1"])
+    return dict(good)
+
+
+m.Reachability.cycle = ch_cycle
+C = yaml("management_ip: %s\ncheckhost_down_max_wait_sec: 0\n" % S1)
+nd, nres = len(c1.detached), len(m.load_results())
+chs.update(ok_first=0, down=99, sent=[])
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "3"]) == 2
+assert len(c1.detached) == nd and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+assert len(m.load_results()) == nres and not m.State(S1).pending
+m.CheckHost.down_since = None
+# 5) it fails while an IP is being tested and comes back: that same IP is tested, no other IP is used
+C = yaml("management_ip: %s\n" % S1)
+chs.update(ok_first=1, down=3, sent=[])               # the check before the round works, then 3 failures
+nb0 = len(events("checkhost_back"))
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
+assert len(c1.detached) == nd + 1 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+last = m.load_results()[-1]
+assert last["verdict"] == "GOOD" and len(m.load_results()) == nres + 1, last
+assert len(events("checkhost_back")) == nb0 + 1
+# 6) it fails while an IP is tested and does not come back: that IP is removed and the run stops
+C = yaml("management_ip: %s\ncheckhost_down_max_wait_sec: 0\n" % S1)
+chs.update(ok_first=1, down=999, sent=[])
+with _ctx2.redirect_stdout(_io2.StringIO()) as out6:
+    assert m.main(C + ["test", "--yes", "--rounds", "3"]) == 2
+assert len(c1.detached) == nd + 2 and [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+last = m.load_results()[-1]
+assert last["verdict"] == "ERROR" and "check-host.net has not worked" in last["error"], last
+assert "not tested (released after an error)" in out6.getvalue()
+m.Http.request, m.CheckHost.nodes = base_req_ch, saved_nodes
+m.Reachability.preflight = lambda self, ip: None
+m.Reachability.cycle = lambda self, ip, purpose: dict(good)
+m.CheckHost.down_since = None
+print("CHECK-HOST OUTAGE OK")

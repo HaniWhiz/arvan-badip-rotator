@@ -170,6 +170,11 @@ A value written into the YAML file is stored in plain text, so `chmod 600` the f
 - check-host.net requests are paced. Two checks of the same IP are `check_spacing_sec` (20 s) apart, and all servers together send at most one request per `checkhost_min_spacing_sec` (15 s); with `ping+tcp` a check is two requests.
 - Several servers are not N× faster than one, because they share the check-host queue.
 - check-host's limits are not documented. Each time it refuses a request, the script waits 2 minutes and doubles `checkhost_min_spacing_sec` for the rest of the run, up to `checkhost_max_spacing_sec` (60 s).
+- check-host.net itself sometimes fails (HTTP 500, an error page, or no answer). That says nothing about the IP, so the script waits instead of judging IPs:
+  - Before the first IP of a run, it sends one check (of the management IP). No IP is taken until check-host.net answers.
+  - An IP that is being tested when check-host.net fails stays attached and is tested once it answers again.
+  - It tries again after 30 s, then 60 s, then every 2 minutes. At the start of an outage it sends one check without a node list, and the log says whether check-host.net is down or fails only on the nodes this script asks for.
+  - After `checkhost_down_max_wait_sec` (30 min) the run stops, removes the IP under test, and takes no more IPs.
 - **Ctrl-C** stops every server. Each one first releases the test IP it has attached.
 - The other commands (`init`, `preflight`, `cleanup`, ...) go through the servers one after another. `--server IP` limits any command to one of them.
 - `server_id` is optional. If you set it, give one UUID per IP, in the same order.
