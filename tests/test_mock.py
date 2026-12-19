@@ -1,5 +1,6 @@
 """End-to-end test of arvin_agent_badip against a fake ArvanCloud API, fake VMs over a
 fake ssh, and a fake check-host. Run:  python3 tests/test_mock.py"""
+import contextlib
 import itertools
 import types
 import json
@@ -61,6 +62,19 @@ def fake_networks():
     return nets
 
 
+NO_DELETE_PORTS = False
+legacy_calls = []
+
+
+def release_pid(method, url):
+    """The port a release request is for (DELETE /ports/{id} or the old PATCH .../detach)."""
+    if method == "DELETE" and "/ports/" in url:
+        return url.split("/ports/")[1].split("/")[0]
+    if method == "PATCH" and url.endswith("/detach"):
+        return url.split("/networks/")[1].split("/")[0]
+    return None
+
+
 def fake_call(self, method, url, body=None, idempotent=None, allow_404=False, empty_body=False):
     keys_seen.append(self._key)
     path = url.split("/regions/ir-thr-ba1")[1]
@@ -69,7 +83,7 @@ def fake_call(self, method, url, body=None, idempotent=None, allow_404=False, em
         return [c.server() for c in cloud.values()]
     if method == "GET" and path == "/networks":
         return fake_networks()
-    if method == "GET" and path == "/quotas":
+    if method == "GET" and path == "/quota":
         return {}
     if method == "GET" and path == "/securities":
         return [{"id": "sg1", "name": "Default"}, {"id": "sg2", "name": "allow-any"}]
@@ -87,15 +101,24 @@ def fake_call(self, method, url, body=None, idempotent=None, allow_404=False, em
             if c.fail_add == "lost":
                 raise m.AmbiguousRequestError("lost")
             return None                              # the real reply carries no port details
-    if method == "PATCH" and parts[0] == "networks" and parts[2] == "detach":
+    if (method == "DELETE" and parts[0] == "ports" and len(parts) == 2) or \
+            (method == "PATCH" and parts[0] == "networks" and parts[2] == "detach"):
         pid = parts[1]
+        if method == "DELETE" and NO_DELETE_PORTS:          # an API without DELETE /ports/{id}
+            raise m.ApiError(method, url, 404, "Not Found", None)
         assert not pid.startswith("p-mgmt"), "tried to release the management port!"
         assert pid != "p-other", "tried to release another server's port!"
+        hit = False
         for c in cloud.values():
             if any(p["id"] == pid for p in c.ports):
-                assert body["server_id"] == c.sid
+                if method == "PATCH":
+                    assert body["server_id"] == c.sid
+                legacy_calls.extend([pid] if method == "PATCH" else [])
                 c.detached.append(pid)
                 c.ports = [p for p in c.ports if p["id"] != pid]
+                hit = True
+        if method == "DELETE" and not hit:
+            raise m.ApiError(method, url, 404, "port id was not found", None)
         return {}
     raise AssertionError((method, path))
 
@@ -562,7 +585,7 @@ up.update(after=10 ** 6, cycles=0)
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
 last = m.load_results()[-1]
 assert last["ready"] is False and last["verdict"] == "DOWN" and last["released"] is True, last
-assert up["cycles"] == 300 // 30 + 1 and len(last["cycles"]) == 1, (up, last)
+assert up["cycles"] == 300 // 20 + 1 and len(last["cycles"]) == 1, (up, last)
 # 5) ready_wait_sec: 0 turns the wait off: the checks run once each
 up.update(after=0, cycles=0)
 assert m.main(yaml("management_ip: %s\nready_wait_sec: 0\n" % S1) + ["test", "--yes", "--rounds", "1"]) == 0
@@ -745,14 +768,15 @@ def ch_http(self, method, url, headers=None, json_body=None, idempotent=None, re
 
 m.Http.request = ch_http
 cp = m.server_config(m.load_config({}, None), S1, 0, 1)
-assert cp["CHECKHOST_MIN_SPACING_SEC"] == 30 and cp["CHECK_SPACING_SEC"] == 30
+assert cp["CHECKHOST_MIN_SPACING_SEC"] == 10 and cp["CHECK_SPACING_SEC"] == 20
+m.CheckHost.spacing = None
 lg = m.EventLog(cp, quiet=True)
 ch_a, ch_b = m.CheckHost(cp, m.Http(cp, lg), lg), m.CheckHost(cp, m.Http(cp, lg), lg)     # two servers
 m.CheckHost.last_submit = 0.0
 ch_a.submit("tcp", "1.1.1.1:22", ["ir1"])
 assert naps == []                                     # the first request goes out at once
 ch_b.submit("tcp", "2.2.2.2:22", ["ir1"])             # another server, right after it
-assert len(naps) == 1 and 29 <= naps[0] <= 30, naps   # it waits its turn in the shared queue
+assert len(naps) == 1 and 9 <= naps[0] <= 10, naps    # it waits its turn in the shared queue
 assert 0 < ch_a.last_own_submit <= ch_b.last_own_submit
 # check-host answers "limit exceeded": the queue backs off for 2 minutes, for every server
 naps.clear()
@@ -760,6 +784,14 @@ replies[:] = [{"error": "limit_exceeded"}]
 m.CheckHost.last_submit = 0.0
 ch_a.run("tcp", "1.1.1.1:22", ["ir1"])
 assert any(119 <= x <= 120 for x in naps), naps
+assert m.CheckHost.spacing == 20                      # and the queue is slower from now on
+replies[:] = [{"error": "limit_exceeded"}, {"error": "limit_exceeded"}]
+with contextlib.suppress(m.InconclusiveError):
+    ch_a.run("tcp", "1.1.1.1:22", ["ir1"])
+replies[:] = [{"error": "limit_exceeded"}]
+ch_a.run("tcp", "1.1.1.1:22", ["ir1"])
+assert m.CheckHost.spacing == 60                      # capped at checkhost_max_spacing_sec
+m.CheckHost.spacing = None
 m.Http.request = saved_request
 
 
@@ -773,7 +805,7 @@ m.CheckHost.last_submit = 0.0
 naps.clear()
 C = yaml("management_ip: %s\n" % S1)
 assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
-assert any(29 <= x <= 30 for x in naps), naps         # the IP's second check: 30 s after its first
+assert any(19 <= x <= 20 for x in naps), naps         # the IP's second check: 20 s after its first
 m.nap = real_nap
 print("PACING OK")
 
@@ -851,8 +883,8 @@ ignored, base_call2 = set(), m.ArvanAPI.call
 
 
 def slow_detach(self, method, url, body=None, idempotent=None, allow_404=False, empty_body=False):
-    if method == "PATCH" and url.endswith("/detach"):
-        pid = url.split("/networks/")[1].split("/")[0]
+    pid = release_pid(method, url)
+    if pid:
         if pid not in ignored:                    # the first request for each port is not carried out
             ignored.add(pid)
             return {}
@@ -1010,8 +1042,8 @@ pause = threading.Event()
 
 def slow_cloud(self, method, url, body=None, idempotent=None, allow_404=False, empty_body=False):
     c = cloud["srv1"]
-    if method == "PATCH" and url.endswith("/detach"):
-        pid = url.split("/networks/")[1].split("/")[0]
+    pid = release_pid(method, url)
+    if pid:
         if any(p["id"] == pid for p in c.ports):
             slow["removing"].setdefault(pid, slow["reads"])
         return {}
@@ -1106,3 +1138,18 @@ assert not m.State(S1).pending and not m.State(S1).releasing
 m.ArvanAPI.call, m.Http.request = base_call3, base_req3
 m.Reachability.cycle = lambda self, ip, purpose: dict(good)
 print("CTRL-C OVERLAP OK")
+
+# ---- release: DELETE /ports/{id} is used; an API without it falls back to PATCH .../detach ------------
+C = yaml("management_ip: %s\n" % S1)
+nd, nl = len(c1.detached), len(legacy_calls)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "2"]) == 0
+assert len(c1.detached) == nd + 2 and len(legacy_calls) == nl          # DELETE did it, no fallback
+NO_DELETE_PORTS = True
+nd = len(c1.detached)
+with _ctx2.redirect_stdout(_io2.StringIO()):
+    assert m.main(C + ["test", "--yes", "--rounds", "1"]) == 0
+assert len(c1.detached) == nd + 1 and len(legacy_calls) == nl + 1      # 404 + still listed: fallback
+assert [p["id"] for p in c1.ports] == ["p-mgmt-srv1"]
+NO_DELETE_PORTS = False
+print("DELETE PORT OK")

@@ -18,9 +18,9 @@ The management IP is never released, and neither is its port or any port that ex
 **`panel` (default).** On ArvanCloud the panel does it: when an IP is added it writes the netplan config and the route on the server, and when the IP is deleted it removes them. While a test IP is attached the **management IP is unusable**, so in this mode the script never uses SSH:
 
 1. Add the IP through the API. If ArvanCloud answers that the server is busy (it may still be removing the previous test IP), the script asks again every 10 s; a refusal creates nothing.
-2. After `new_ip_settle_sec` (20 s), check it from Iran and the other regions in one request. The panel needs a variable time to set up a new IP, and an IP checked too early looks `DOWN` everywhere, so until some node answers the check is repeated every `check_spacing_sec` (30 s). The first check that gets an answer counts as check 1. An IP nobody answers within `ready_wait_sec` (300 s) is `DOWN`.
+2. After `new_ip_settle_sec` (20 s), check it from Iran and the other regions in one request. The panel needs a variable time to set up a new IP, and an IP checked too early looks `DOWN` everywhere, so until some node answers the check is repeated every `check_spacing_sec` (20 s). The first check that gets an answer counts as check 1. An IP nobody answers within `ready_wait_sec` (300 s) is `DOWN`.
 3. Check it again (`checks_per_ip`, 2 checks in all).
-4. Ask ArvanCloud to remove it, and **go straight on to the next IP**. The removal can take several minutes; it is confirmed in the background (the request is repeated every `release_retry_sec`), and the result row is written once the IP is gone. The server never holds more than `max_public_ips_per_server` (4) public IPs: if it would, the script waits for a removal to finish. `overlap_release: false` waits for each removal instead.
+4. Ask ArvanCloud to remove it (`DELETE /ports/{port_id}`, which releases the port's public IP), and **go straight on to the next IP**. The removal can take several minutes; it is confirmed in the background (the request is repeated every `release_retry_sec`), and the result row is written once the IP is gone. The server never holds more than `max_public_ips_per_server` (4) public IPs: if it would, the script waits for a removal to finish. `overlap_release: false` waits for each removal instead.
 5. At the end of the run, wait until every test IP is confirmed removed, then for the management IP to answer again.
 
 In a simulation with the timings seen on ArvanCloud (add 15 s, panel 40 s, removal 4 min), this takes about 2.7 min per IP, against 8 min before. If ArvanCloud refuses to add an IP while it is removing another one, it is about 5.8 min per IP. `checks_per_ip: 1` is faster still, at the cost of a second opinion.
@@ -43,7 +43,7 @@ Only the API key is needed. `ssh_user` and `ssh_key` are ignored.
    - The probes come from up to 10 Iranian nodes.
    - Control nodes outside Iran tell "blocked in Iran" apart from "down".
    - A probe-health check against `1.1.1.1:443` from the Iranian nodes filters out nodes that are themselves broken.
-4. **Release:** it removes the IP from the OS, sends `PATCH /networks/{port}/detach`, and waits until the panel no longer lists the port.
+4. **Release:** it removes the IP from the OS, sends `DELETE /ports/{port_id}`, and waits until the panel no longer lists the port.
 5. **Save:** the result goes to `~/arvin-agent-badip/results.csv` and `results.jsonl`.
 
 Before the first round, the management IP's replies are pinned to its own NIC with a policy route (`from <mgmt-ip> lookup 2099`). A new NIC therefore can't take over your SSH return path. The pin is confirmed with a **fresh** SSH connection. If that confirmation fails, a watchdog inside the VM undoes the pin after 90 s. The pin is removed at the end of the run.
@@ -132,9 +132,9 @@ A value written into the YAML file is stored in plain text, so `chmod 600` the f
 **Several servers:**
 - `test` runs all servers **at the same time** (panel mode). Each server does its own rounds, and every output line starts with that server's management IP.
 - `test --sequential`, or `parallel: false` in the YAML file, tests one server after another. `vm_config_mode: ssh` is always one after another.
-- check-host.net requests are paced. Two checks of the same IP are `check_spacing_sec` (30 s) apart, and all servers together send at most one request per `checkhost_min_spacing_sec` (30 s).
+- check-host.net requests are paced. Two checks of the same IP are `check_spacing_sec` (20 s) apart, and all servers together send at most one request per `checkhost_min_spacing_sec` (10 s).
 - Several servers are not N× faster than one, because they share the check-host queue.
-- check-host's limits are not documented. If it starts refusing requests, the script waits 2 minutes and that check may come out unclear; set `checkhost_min_spacing_sec: 60` in that case.
+- check-host's limits are not documented. Each time it refuses a request, the script waits 2 minutes and doubles `checkhost_min_spacing_sec` for the rest of the run, up to `checkhost_max_spacing_sec` (60 s).
 - **Ctrl-C** stops every server. Each one first releases the test IP it has attached.
 - The other commands (`init`, `preflight`, `cleanup`, ...) go through the servers one after another. `--server IP` limits any command to one of them.
 - `server_id` is optional. If you set it, give one UUID per IP, in the same order.
@@ -226,10 +226,11 @@ Exit codes: `0` ok · `1` error · `2` the run stopped early, or something is st
 
 Things to know:
 
-- The API calls come from ArvanCloud's Terraform provider source (`arvancloud/terraform-provider-arvan`, last updated in 2023) and from what the real API answered. They are not in the published v3 reference:
+- The API calls follow ArvanCloud's IaaS API 1.0 reference (https://www.arvancloud.ir/api/iaas/1.0), base `https://napi.arvancloud.ir/ecc/v1/regions/{region}`:
   - `POST /servers/{id}/add-public-ip` with `{"type": "ipv4", "security_groups": [firewall id]}`
-  - `PATCH /networks/{port_id}/detach` with `{"server_id": …}`
+  - `DELETE /ports/{port_id}`: deletes the port and releases its public IP
   - `GET /networks`, where `subnets[].servers[].ips[]` lists each port's IP, MAC and port ID
+  - `PATCH /networks/{id}/detach` takes a network ID, not a port ID. It is used only as a fallback if `DELETE /ports/{id}` answers 404 while the port is still listed.
 - It's unknown whether a few minutes of an extra IPv4 are billed pro-rata. Each additional IPv4 is €2.83/month.
 - Caps: 4 IPs per server and 15 per account. During a parallel run every server holds two IPs at once (its management IP and a test IP), so more than 7 servers can hit the account cap; ArvanCloud then refuses that server's request and only that server stops. You can't choose which IP you get, and Arvan may hand out the same IP again (shown as `seen_before`).
 - check-host.net results are public, its rate limits are not documented, and its Iranian nodes may not match what your users see.
