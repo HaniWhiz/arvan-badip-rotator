@@ -46,6 +46,7 @@ import copy
 import csv
 import datetime as _dt
 import getpass
+import html
 import ipaddress
 import json
 import os
@@ -247,6 +248,14 @@ DEFAULTS: Dict[str, Any] = {
     "CHECKHOST_RESULT_WAIT_SEC": 30,
     "CHECKHOST_RESULT_POLL_SEC": 3,
     "CHECKHOST_LIMIT_BACKOFF_SEC": 120,
+    # check-host.net itself fails now and then (HTTP 5xx, an error page, no answer). That says
+    # nothing about the IP, so the script waits for it instead of judging (and using up) IPs:
+    # no new IP is taken while it fails, and an IP being tested stays attached and is tested
+    # once it answers. Tried again after CHECKHOST_DOWN_RETRY_SEC, doubling up to
+    # CHECKHOST_DOWN_RETRY_MAX_SEC; after CHECKHOST_DOWN_MAX_WAIT_SEC the run stops.
+    "CHECKHOST_DOWN_RETRY_SEC": 30,
+    "CHECKHOST_DOWN_RETRY_MAX_SEC": 120,
+    "CHECKHOST_DOWN_MAX_WAIT_SEC": 1800,
 
     # ---- HTTP -------------------------------------------------------------------
     "HTTP_TIMEOUT_SEC": 30,
@@ -357,6 +366,11 @@ class TransientError(AgentError):
 
 class InconclusiveError(TransientError):
     pass
+
+
+class CheckHostDown(TransientError):
+    """check-host.net itself failed (HTTP 5xx, an error page instead of JSON, or no answer).
+    Says nothing about the IP being checked."""
 
 
 # =============================================================================
@@ -1427,11 +1441,34 @@ def classify_node_result(ctype: str, value: Any) -> Tuple[str, str]:
     return "unknown", "unsupported check type"
 
 
+def _answer_text(resp: HttpResponse) -> str:
+    """A short description of an answer that is not the expected JSON: "HTTP 500 (<page title>)"
+    for an error page, else the start of the body."""
+    text = resp.text or ""
+    if "<html" in text.lower():
+        parts = []
+        for tag in ("title", "h1"):
+            m = re.search(r"<%s[^>]*>(.*?)</%s>" % (tag, tag), text, re.I | re.S)
+            t = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))).strip() if m else ""
+            if t and t not in parts:
+                parts.append(t)
+        what = ": ".join(parts)[:120] or "an error page"
+    else:
+        what = re.sub(r"\s+", " ", text).strip()[:120]
+    return "HTTP %s%s" % (resp.status, " (%s)" % what if what else "")
+
+
+def _net_error(exc: Exception) -> str:
+    """A network error from Http.request -> "no answer (The read operation timed out)"."""
+    return "no answer (%s)" % str(exc).split("network error: ", 1)[-1].split(" | ", 1)[0]
+
+
 class CheckHost:
     # Shared by every server in a run: check-host.net sees one client, so submissions from
     # all servers are paced together (one per CHECKHOST_MIN_SPACING_SEC).
     last_submit = 0.0
     spacing: Optional[float] = None    # current pacing; starts at CHECKHOST_MIN_SPACING_SEC
+    down_since: Optional[float] = None  # check-host.net has been failing since (all servers)
     _lock = threading.Lock()
     PREFERRED_CONTROL_COUNTRIES = ("de", "nl", "fi", "fr", "se", "gb", "pl", "ch", "at", "cz")
 
@@ -1440,6 +1477,8 @@ class CheckHost:
         self.base = cfg["CHECKHOST_BASE"].rstrip("/")
         self._nodes: Optional[Dict[str, Any]] = None
         self.last_own_submit = 0.0     # this server's latest request (CHECK_SPACING_SEC)
+        self.waited = 0.0              # seconds this server spent waiting for check-host.net
+        self._retry: Optional[float] = None   # set while check-host.net is failing
 
     def nodes(self) -> Dict[str, Any]:
         if self._nodes is None:
@@ -1493,9 +1532,8 @@ class CheckHost:
                 return picked
         return list(self.cfg["CONTROL_NODES_FALLBACK"])
 
-    def submit(self, ctype: str, host: str, nodes: List[str]) -> Tuple[str, Dict[str, Any], str]:
-        q = [("host", host)] + [("node", n) for n in nodes]
-        url = "%s/check-%s?%s" % (self.base, ctype, urllib.parse.urlencode(q))
+    def _get(self, url: str) -> HttpResponse:
+        """One paced request to check-host.net. CheckHostDown when it does not answer."""
         with CheckHost._lock:                               # servers take turns
             if CheckHost.spacing is None:
                 CheckHost.spacing = float(self.cfg["CHECKHOST_MIN_SPACING_SEC"])
@@ -1504,45 +1542,135 @@ class CheckHost:
                 self.log.debug("checkhost_pacing", sleep_sec=int(wait))
                 nap(wait)
             CheckHost.last_submit = self.last_own_submit = time.time()
-            resp = self.http.request("GET", url, retries=0)
+            try:
+                return self.http.request("GET", url, retries=0)
+            except TransientError as exc:
+                raise CheckHostDown(_net_error(exc))
+
+    def submit(self, ctype: str, host: str, nodes: List[str]) -> Tuple[str, Dict[str, Any], str]:
+        q = [("host", host)] + [("node", n) for n in nodes]
+        resp = self._get("%s/check-%s?%s" % (self.base, ctype, urllib.parse.urlencode(q)))
         j = resp.json
         if resp.status == 429 or (isinstance(j, dict) and j.get("error") == "limit_exceeded"):
             raise CheckHostLimit("check-host.net rate limit")
-        if resp.status != 200 or not isinstance(j, dict) or not j.get("ok"):
-            raise InconclusiveError("check-host submit failed: HTTP %s %s" % (resp.status, resp.text[:200]))
+        if resp.status >= 500 or not isinstance(j, dict):
+            raise CheckHostDown(_answer_text(resp))
+        if resp.status != 200 or not j.get("ok"):
+            raise InconclusiveError("check-host.net refused the check: HTTP %s %s"
+                                    % (resp.status, json.dumps(j)[:200]))
         return str(j["request_id"]), dict(j.get("nodes") or {}), str(j.get("permanent_link") or "")
 
     def results(self, rid: str, nodes: List[str]) -> Dict[str, Any]:
         deadline = time.time() + float(self.cfg["CHECKHOST_RESULT_WAIT_SEC"])
-        last: Dict[str, Any] = {}
+        last: Optional[Dict[str, Any]] = None
+        error = ""
         while True:
             nap(float(self.cfg["CHECKHOST_RESULT_POLL_SEC"]))
-            resp = self.http.request("GET", "%s/check-result/%s" % (self.base, rid), retries=1)
-            if resp.status == 200 and isinstance(resp.json, dict):
-                last = resp.json
-                if all(last.get(n) is not None for n in nodes):
-                    return last
+            try:
+                resp = self.http.request("GET", "%s/check-result/%s" % (self.base, rid), retries=1)
+                if resp.status == 200 and isinstance(resp.json, dict):
+                    last = resp.json
+                    if all(last.get(n) is not None for n in nodes):
+                        return last
+                else:
+                    error = _answer_text(resp)
+            except TransientError as exc:
+                error = _net_error(exc)
             if time.time() >= deadline:
-                return last
+                if last is None and error:              # not one answer: check-host.net is failing
+                    raise CheckHostDown("%s, asked for the results" % error)
+                return last or {}
 
-    def run(self, ctype: str, host: str, nodes: List[str]) -> Tuple[Dict[str, Any], List[str], str]:
-        for attempt in range(2):
+    def run(self, ctype: str, host: str, nodes: List[str],
+            note: str = "the IP stays attached and is checked as soon as check-host.net answers again"
+            ) -> Tuple[Dict[str, Any], List[str], str]:
+        limited = False
+        while True:
+            t0 = time.time()
             try:
                 rid, accepted, link = self.submit(ctype, host, nodes)
                 acc = [n for n in nodes if n in accepted] or list(accepted.keys())
-                return self.results(rid, acc), acc, link
+                out = self.results(rid, acc), acc, link
+                self._back()
+                return out
+            except CheckHostDown as exc:
+                self.waited += time.time() - t0
+                self._wait_out(exc, host, note)
             except CheckHostLimit:
-                if attempt == 0:
-                    backoff = float(self.cfg["CHECKHOST_LIMIT_BACKOFF_SEC"])
-                    self.log.warning("checkhost_limit_backoff", sleep_sec=backoff)
-                    with CheckHost._lock:                   # every server backs off, not only this one
-                        cur = CheckHost.spacing or float(self.cfg["CHECKHOST_MIN_SPACING_SEC"])
-                        CheckHost.spacing = min(max(cur * 2, 1.0),
-                                                max(cur, float(self.cfg["CHECKHOST_MAX_SPACING_SEC"])))
-                        self.log.warning("checkhost_slower", spacing_sec=int(CheckHost.spacing))
-                        CheckHost.last_submit = max(CheckHost.last_submit,
-                                                    time.time() + backoff - CheckHost.spacing)
-        raise InconclusiveError("check-host.net rate limit persisted")
+                self._back()
+                if limited:
+                    raise InconclusiveError("check-host.net rate limit persisted")
+                limited = True
+                backoff = float(self.cfg["CHECKHOST_LIMIT_BACKOFF_SEC"])
+                self.log.warning("checkhost_limit_backoff", sleep_sec=backoff)
+                with CheckHost._lock:                       # every server backs off, not only this one
+                    cur = CheckHost.spacing or float(self.cfg["CHECKHOST_MIN_SPACING_SEC"])
+                    CheckHost.spacing = min(max(cur * 2, 1.0),
+                                            max(cur, float(self.cfg["CHECKHOST_MAX_SPACING_SEC"])))
+                    self.log.warning("checkhost_slower", spacing_sec=int(CheckHost.spacing))
+                    CheckHost.last_submit = max(CheckHost.last_submit,
+                                                time.time() + backoff - CheckHost.spacing)
+
+    def ensure_up(self, ctype: str, host: str, nodes: List[str], note: str) -> None:
+        """Send one check (its result is not needed) and wait while check-host.net fails."""
+        while True:
+            t0 = time.time()
+            try:
+                self.submit(ctype, host, nodes)
+            except CheckHostDown as exc:
+                self.waited += time.time() - t0
+                self._wait_out(exc, host, note)
+                continue
+            except (CheckHostLimit, InconclusiveError):
+                pass                                        # it answered: it is up
+            self._back()
+            return
+
+    def _diagnose(self, host: str) -> str:
+        """One check WITHOUT a node list: is check-host.net down, or does it fail on our nodes?"""
+        q = urllib.parse.urlencode([("host", host), ("max_nodes", "3")])
+        try:
+            resp = self._get("%s/check-ping?%s" % (self.base, q))
+        except CheckHostDown as exc:
+            return "a check without a node list fails too (%s): check-host.net itself is down" % exc
+        j = resp.json
+        if resp.status == 200 and isinstance(j, dict) and j.get("ok"):
+            return ("a check WITHOUT a node list works, so check-host.net fails on one of the nodes "
+                    "this script asks for; set probe_nodes / probe_regions in the YAML to avoid it")
+        return ("a check without a node list fails too (%s): check-host.net itself is down, or it "
+                "refuses this computer's IP" % _answer_text(resp))
+
+    def _wait_out(self, exc: CheckHostDown, host: str, note: str) -> None:
+        """check-host.net failed: wait, so the caller can try again. AbortRun once it has been
+        failing for CHECKHOST_DOWN_MAX_WAIT_SEC (counted for all servers together)."""
+        cfg, now = self.cfg, time.time()
+        limit = float(cfg["CHECKHOST_DOWN_MAX_WAIT_SEC"])
+        with CheckHost._lock:
+            if CheckHost.down_since is None:
+                CheckHost.down_since = now
+            down = now - CheckHost.down_since
+        if self._retry is None:                             # the start of an outage, for this server
+            self._retry = float(cfg["CHECKHOST_DOWN_RETRY_SEC"])
+            self.log.warning("checkhost_down", error=str(exc), why=self._diagnose(host),
+                             note="this is check-host.net failing, not the IP; " + note)
+        if down >= limit:
+            raise AbortRun("check-host.net has not worked for %d min (last answer: %s); stopped so that no "
+                           "more IPs are used. Run again once https://check-host.net works" % (down // 60, exc))
+        wait = max(1.0, min(self._retry, limit - down))
+        self.log.say("  check-host.net has been failing for %s (%s); trying again in %ds (gives up after "
+                     "%d min) ..." % ("%dm%02ds" % divmod(int(down), 60) if down >= 60 else "%ds" % down,
+                                      exc, int(wait), int(limit) // 60))
+        nap(wait)
+        self.waited += wait
+        self._retry = min(self._retry * 2, float(cfg["CHECKHOST_DOWN_RETRY_MAX_SEC"]))
+
+    def _back(self) -> None:
+        """check-host.net answered: the outage (if any) is over."""
+        with CheckHost._lock:
+            since, CheckHost.down_since = CheckHost.down_since, None
+        if self._retry is not None:
+            self._retry = None
+            self.log.info("checkhost_back", down_for_sec=int(time.time() - since) if since else 0)
 
 
 class Reachability:
@@ -1559,9 +1687,16 @@ class Reachability:
             return "%s://%s:%d%s" % ("https" if port == 443 else "http", ip, port, self.cfg["CHECK_HTTP_PATH"])
         return ip
 
-    def cycle(self, ip: str, purpose: str) -> Dict[str, Any]:
-        types = check_types(self.cfg)
-        ctype = "+".join(types)
+    def preflight(self, ip: str) -> None:
+        """Before a new IP is taken: make sure check-host.net takes checks (it fails now and
+        then). One check of `ip` is sent; while check-host.net fails, wait."""
+        probes, others, _r = self.nodes()
+        t = check_types(self.cfg)[0]
+        self.ch.ensure_up(t, self.target(ip, t), probes + others,
+                          "no new IP is taken until it answers again")
+
+    def nodes(self) -> Tuple[List[str], List[str], Dict[str, str]]:
+        """(Iranian nodes, nodes outside Iran, node -> region)."""
         probes = self.ch.probe_nodes()                       # the Iranian group
         region_of: Dict[str, str] = {n: "iran" for n in probes}
         per = int(self.cfg["PROBE_PER_REGION"])
@@ -1576,6 +1711,12 @@ class Reachability:
                 if n not in probes:
                     region_of[n] = "control"
                     others.append(n)
+        return probes, others, region_of
+
+    def cycle(self, ip: str, purpose: str) -> Dict[str, Any]:
+        types = check_types(self.cfg)
+        ctype = "+".join(types)
+        probes, others, region_of = self.nodes()
         # one check-host request per type; a node reaches the IP if any type got an answer
         results: Dict[str, List[Tuple[str, str, str]]] = {}
         links: List[str] = []
@@ -3198,6 +3339,11 @@ class Agent:
             return None
         spacing = float(cfg["CHECK_SPACING_SEC"])
         start, tries = time.time(), max(1, int(wait // max(spacing, 1.0)) + 1)
+        waited0 = self.ch.waited
+
+        def elapsed() -> int:                       # time spent waiting for check-host.net excluded
+            return int(time.time() - start - (self.ch.waited - waited0))
+
         last: Optional[Dict[str, Any]] = None
         for n in range(tries):
             if rec.get("ready_probes"):              # two requests about one IP stay CHECK_SPACING_SEC apart
@@ -3212,18 +3358,18 @@ class Agent:
             last = res
             if int(res.get("ok") or 0) + int(res.get("outside_ok") or 0) > 0:
                 rec.update(ready=True, ready_from="iran" if res.get("ok") else "outside",
-                           ready_after_sec=int(time.time() - start))
+                           ready_after_sec=elapsed())
                 if n:
                     self.log.say("  %s answers after %ds; that check counts as check 1"
                                  % (ip, rec["ready_after_sec"]))
                 return res
-            if time.time() - start >= wait or n + 1 >= tries:
+            if elapsed() >= wait or n + 1 >= tries:
                 break
             self.log.say("  %s does not answer from anywhere yet (the panel may still be setting it up); "
                          "checking again in %ds ..." % (ip, int(spacing)))
         if last is None:
             return None
-        rec.update(ready=False, ready_after_sec=int(time.time() - start))
+        rec.update(ready=False, ready_after_sec=elapsed())
         self.log.warning("not_ready", ip=ip, waited_sec=rec["ready_after_sec"])
         self.log.say("  %s did not answer from anywhere within %ds: DOWN" % (ip, int(wait)))
         return last
@@ -3369,6 +3515,8 @@ class Agent:
                 else:
                     self.log.say("\n===== round %d/%d =====" % (n, rounds))
                 self.guard_beat()
+                if n == 1 or CheckHost.down_since is not None:
+                    self.reach.preflight(self.cfg["MANAGEMENT_IP"])
                 rec = self.one_round(run_id, n, seen)
                 seen.add(rec["ip"])
         except AbortRun as exc:
