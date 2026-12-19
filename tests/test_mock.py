@@ -1593,9 +1593,9 @@ def gp_http(self, method, url, headers=None, json_body=None, idempotent=None, re
 m.Http.request = gp_http
 local = {"v": ("ok", "ping ok, tcp 22 ok")}
 saved_local = m.local_reach
-m.local_reach = lambda ip, port, kinds, count=3: local["v"]
+m.local_reach = lambda ip, port, kinds, count=3, iface="": local["v"]
 saved_guard = m.local_path_intercepted
-m.local_path_intercepted = lambda ip, port: False
+m.local_path_intercepted = lambda ip, port, iface="": False
 cg = m.server_config(m.load_config({}, None), S1, 0, 1)
 cg["PROBE_REGIONS"] = {"iran": ["ir"], "europe": ["de", "nl"], "usa": ["us"]}
 lg2 = m.EventLog(cg, quiet=True)
@@ -1632,7 +1632,7 @@ with _ctx2.redirect_stdout(_io2.StringIO()):
 assert len(c1.detached) == nd + 2 and m.load_results()[-1]["verdict"] == "GOOD", m.load_results()[-1]
 # a VPN on this computer answers every connection: the run stops before any IP is taken
 m.GlobalpingReach.guard_ok = False
-m.local_path_intercepted = lambda ip, port: True
+m.local_path_intercepted = lambda ip, port, iface="": True
 nd = len(c1.detached)
 with _ctx2.redirect_stdout(_io2.StringIO()):
     assert m.main(C + ["test", "--yes", "--rounds", "2"]) == 2
