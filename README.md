@@ -11,6 +11,16 @@ The tool is one file, `arvin_agent_badip.py`, and needs only the Python 3.8+ sta
 
 The management IP is never released, and neither is its port or any port that existed before a round. Only the port the round created is released.
 
+## Who checks the IP
+
+By default (`checker: globalping`) check-host.net is not used:
+
+- **Iran:** this computer pings the new IP and opens a TCP connection to port 22, over your own Iranian internet line. **Turn any VPN off**, or the Iran result is wrong. Only a completed connection counts; a refused one does not, since filters inject resets.
+- **Outside Iran:** [Globalping](https://globalping.io) probes in the `probe_regions` outside Iran (`globalping_per_region` each, 2) run a TCP check to port 22 (`globalping_types`: `tcp`, `ping` or `ping+tcp`). No account is needed. The free limit is 250 probe results an hour; when it is used up, the script waits for the reset. A free token from globalping.io (`globalping_token`, or `$GLOBALPING_TOKEN`) raises the limit.
+- The verdicts are the same: GOOD = reached from Iran and from outside; BAD = Iran only, or blocked in Iran.
+- If the Globalping API fails (HTTP 5xx or no answer), the script waits the same way it did for check-host.net (below), up to `checkhost_down_max_wait_sec`.
+- `checker: checkhost` uses check-host.net nodes as before.
+
 ## Two modes
 
 `vm_config_mode` in the YAML file chooses how a new IP gets configured on the server.

@@ -111,6 +111,15 @@ parallel: true                    # several management IPs: test all servers at 
 # Regions tested on every check (check-host.net node country codes).
 # "iran" is the Iranian group; every other region counts as "outside Iran".
 # one line: region=country codes, regions separated by ";"
+# Who checks each new IP:
+#   globalping (default): Iran = THIS computer (ping + TCP port 22 from your own Iranian internet line;
+#               turn any VPN off, or the Iran result is wrong); outside Iran = Globalping probes
+#               (api.globalping.io, free, no account). The free limit is 250 probe results an hour;
+#               a free token from globalping.io raises it: globalping_token: "..." (or $GLOBALPING_TOKEN)
+#   checkhost:  check-host.net nodes in Iran and outside (the old way)
+checker: globalping
+globalping_per_region: 2          # Globalping probes per region outside Iran, in each check
+globalping_types: tcp             # outside-Iran check: tcp (port 22), ping, or ping+tcp (twice the probes)
 probe_regions: "iran=ir; europe=de,nl,fr,gb,se,fi,pl,ch,at,cz,es,it,ro; usa=us; asia=sg,jp,hk,in,kr; other=au,br,za,ca,ae,tr"
 probe_per_region: 3
 
