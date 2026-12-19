@@ -99,9 +99,10 @@ parallel: true                    # several management IPs: test all servers at 
 probe_regions: "iran=ir; europe=de,nl,fr,gb,se,fi,pl,ch,at,cz,es,it,ro; usa=us; asia=sg,jp,hk,in,kr; other=au,br,za,ca,ae,tr"
 probe_per_region: 3
 
-# How "reachable from Iran" is tested (sshd already listens on 0.0.0.0:22).
-check_type: tcp                   # tcp | ping | http
-check_port: 22
+# How "reachable" is tested. ping+tcp: one ping request and one TCP request (to check_port) per
+# check; a node counts as reaching the IP if EITHER gets an answer. Single types: tcp | ping | http.
+check_type: ping+tcp
+check_port: 22                    # sshd listens on 0.0.0.0:22
 check_http_path: /                # only for check_type: http
 
 # =============================================================================
@@ -137,7 +138,7 @@ new_ip_settle_sec: 20
 ready_wait_sec: 300
 # check-host.net pacing (its limits are not documented):
 check_spacing_sec: 20             # between two checks of the SAME IP
-checkhost_min_spacing_sec: 10     # between any two requests, from ALL servers together
+checkhost_min_spacing_sec: 15     # between any two requests, from ALL servers together
 checkhost_max_spacing_sec: 60     # each time check-host refuses a request, the script waits 2 minutes
                                   # and doubles the spacing above, up to this
 nic_appear_timeout_sec: 120

@@ -132,7 +132,7 @@ A value written into the YAML file is stored in plain text, so `chmod 600` the f
 **Several servers:**
 - `test` runs all servers **at the same time** (panel mode). Each server does its own rounds, and every output line starts with that server's management IP.
 - `test --sequential`, or `parallel: false` in the YAML file, tests one server after another. `vm_config_mode: ssh` is always one after another.
-- check-host.net requests are paced. Two checks of the same IP are `check_spacing_sec` (20 s) apart, and all servers together send at most one request per `checkhost_min_spacing_sec` (10 s).
+- check-host.net requests are paced. Two checks of the same IP are `check_spacing_sec` (20 s) apart, and all servers together send at most one request per `checkhost_min_spacing_sec` (15 s); with `ping+tcp` a check is two requests.
 - Several servers are not N× faster than one, because they share the check-host queue.
 - check-host's limits are not documented. Each time it refuses a request, the script waits 2 minutes and doubles `checkhost_min_spacing_sec` for the rest of the run, up to `checkhost_max_spacing_sec` (60 s).
 - **Ctrl-C** stops every server. Each one first releases the test IP it has attached.
@@ -193,9 +193,9 @@ Regions are set by `probe_regions` in the YAML file (check-host node country cod
 
 **How many IPs:** `--rounds N` (or `rounds:`) tests N IPs on **each** server, so 3 servers × `--rounds 2` = 6 IPs. `--ips N` (or `total_ips:`) tests N IPs **in total**: in a parallel run, whichever server is free takes the next IP until N are done.
 
-Useful flags for `test`: `--checks-per-ip N`, `--check-type tcp|ping|http`, `--check-port P` (only if a service listens on all addresses on that port), and `--sequential`.
+Useful flags for `test`: `--checks-per-ip N`, `--check-type ping+tcp|tcp|ping|http`, `--check-port P` (only if a service listens on all addresses on that port), and `--sequential`.
 
-The default check is a TCP connection to port 22. `--check-type ping` (or `check_type: ping`) uses ICMP ping instead; the firewall must then allow ping.
+The default check is `ping+tcp`: each check sends one ICMP ping request and one TCP request (port 22) to check-host, and a node counts as reaching the IP if **either** gets an answer. An IP that answers ping but has port 22 filtered, or the other way round, is not mistaken for DOWN. `--check-type tcp` (or `ping`, `http`) uses a single type, which needs half as many check-host requests.
 
 Exit codes: `0` ok · `1` error · `2` the run stopped early, or something is still pending · `4` interrupted.
 
