@@ -261,10 +261,18 @@ DEFAULTS: Dict[str, Any] = {
     "CHECKER": "globalping",
     "GLOBALPING_BASE": "https://api.globalping.io/v1",
     "GLOBALPING_TOKEN": "",
-    "GLOBALPING_PER_REGION": 2,       # probes per region outside Iran in each check
+    "GLOBALPING_PER_REGION": 1,       # probes per region outside Iran in each check (free limit: 250 an hour)
     "GLOBALPING_TYPES": "tcp",        # outside checks: tcp (port CHECK_PORT), ping, or ping+tcp
     "GLOBALPING_RESULT_WAIT_SEC": 30,
     "LOCAL_PING_COUNT": 3,
+    # macOS: the Iran checks from this computer go out through this network interface, around a
+    # VPN (a VPN in TUN mode would otherwise answer them itself). auto = the interface of the
+    # default route that is not a VPN tunnel (e.g. en0); "" = no binding (follow the routing table).
+    "LOCAL_IFACE": "auto",
+    # Before a run: a TCP connection from this computer to this (closed) port of the management IP
+    # must NOT succeed. If it does, a VPN / proxy on this computer answers connections itself, and
+    # every "Iran" result would be wrong. 0 turns the guard off.
+    "LOCAL_GUARD_PORT": 1,
     "CHECKHOST_DOWN_RETRY_SEC": 30,
     "CHECKHOST_DOWN_RETRY_MAX_SEC": 120,
     "CHECKHOST_DOWN_MAX_WAIT_SEC": 1800,
@@ -1939,7 +1947,47 @@ def probe_result_ok(item: Dict[str, Any]) -> str:
     return "fail" if r.get("status") == "failed" else "unknown"
 
 
-def local_reach(ip: str, port: int, kinds: List[str], count: int = 3) -> Tuple[str, str]:
+_IFACE_CACHE: Dict[str, str] = {}
+_TUNNEL_PREFIXES = ("utun", "ipsec", "ppp", "tun", "tap", "wg", "gif", "stf", "lo")
+
+
+def local_iface(setting: Any) -> str:
+    """The interface the local checks are bound to ("" = none). macOS only."""
+    want = str(setting if setting is not None else "auto").strip()
+    if sys.platform != "darwin" or not want:
+        return ""
+    if want.lower() != "auto":
+        return want
+    if "auto" not in _IFACE_CACHE:
+        found = ""
+        try:
+            out = subprocess.run(["netstat", "-rn", "-f", "inet"], capture_output=True, text=True,
+                                 timeout=10).stdout
+            for line in out.splitlines():
+                f = line.split()
+                if len(f) >= 4 and f[0] == "default" and not f[-1].startswith(_TUNNEL_PREFIXES) \
+                        and not f[1].startswith("link#"):
+                    found = f[-1]
+                    break
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _IFACE_CACHE["auto"] = found
+    return _IFACE_CACHE["auto"]
+
+
+def _bound_connect(ip: str, port: int, iface: str, timeout: float) -> None:
+    """TCP connect from this computer, out through `iface` when given (macOS IP_BOUND_IF)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if iface:
+            s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(iface))   # IP_BOUND_IF
+        s.settimeout(timeout)
+        s.connect((ip, port))
+    finally:
+        s.close()
+
+
+def local_reach(ip: str, port: int, kinds: List[str], count: int = 3, iface: str = "") -> Tuple[str, str]:
     """From this computer: ping and/or a TCP connect. Only a completed connection counts: a
     refusal may be a reset injected by a filter on the way. -> (ok|fail, detail)"""
     parts = []
@@ -1947,7 +1995,7 @@ def local_reach(ip: str, port: int, kinds: List[str], count: int = 3) -> Tuple[s
         if IS_WINDOWS:
             cmd = ["ping", "-n", str(count), "-w", "2000", ip]
         elif sys.platform == "darwin":
-            cmd = ["ping", "-c", str(count), "-t", str(count * 2 + 2), ip]
+            cmd = ["ping", "-c", str(count), "-t", str(count * 2 + 2)] + (["-b", iface] if iface else []) + [ip]
         else:
             cmd = ["ping", "-c", str(count), "-w", str(count * 2 + 2), ip]
         try:
@@ -1958,8 +2006,8 @@ def local_reach(ip: str, port: int, kinds: List[str], count: int = 3) -> Tuple[s
         parts.append(("ping", ok))
     if "tcp" in kinds:
         try:
-            with socket.create_connection((ip, port), timeout=5):
-                ok = True
+            _bound_connect(ip, port, iface, 5.0)
+            ok = True
         except OSError:
             ok = False
         parts.append(("tcp %d" % port, ok))
@@ -1967,16 +2015,41 @@ def local_reach(ip: str, port: int, kinds: List[str], count: int = 3) -> Tuple[s
     return ("ok" if good else "fail"), ", ".join("%s %s" % (k, "ok" if ok else "no answer") for k, ok in parts)
 
 
+def local_path_intercepted(ip: str, port: int, iface: str = "") -> bool:
+    """True when a TCP connection to a closed port of `ip` succeeds: something on this computer
+    (a VPN in TUN mode, a transparent proxy) accepts connections instead of the real host."""
+    try:
+        _bound_connect(ip, port, iface, 5.0)
+        return True
+    except OSError:
+        return False
+
+
 class GlobalpingReach(Reachability):
     """Iran = this computer; outside Iran = Globalping probes. Same result format and verdicts."""
+    guard_ok = False
 
     def preflight(self, ip: str) -> None:
+        port = int(self.cfg.get("LOCAL_GUARD_PORT") or 0)
+        iface = local_iface(self.cfg.get("LOCAL_IFACE"))
+        if port and not self.guard_ok:
+            if iface:
+                self.log.info("local_checks_via", iface=iface,
+                              note="the Iran checks from this computer go out through %s, around any VPN" % iface)
+            if local_path_intercepted(ip, port, iface):
+                raise AbortRun(
+                    "a VPN or proxy on this computer answers connections itself (a TCP connection to "
+                    "the closed port %s:%d succeeded), so the Iran check from this computer would be "
+                    "wrong. Turn the VPN off, or let it send Iranian addresses direct (e.g. a "
+                    "geoip:ir -> direct rule), and run again. No IP was taken." % (ip, port))
+            GlobalpingReach.guard_ok = True
         self.ch.ensure_up("ping", ip, [], "no new IP is taken until it answers again")
 
     def cycle(self, ip: str, purpose: str) -> Dict[str, Any]:
         cfg = self.cfg
         local_kinds = check_types(cfg)
-        lv, ld = local_reach(ip, int(cfg["CHECK_PORT"]), local_kinds, int(cfg["LOCAL_PING_COUNT"]))
+        lv, ld = local_reach(ip, int(cfg["CHECK_PORT"]), local_kinds, int(cfg["LOCAL_PING_COUNT"]),
+                             local_iface(cfg.get("LOCAL_IFACE")))
         kinds = [t for t in re.split(r"[+,\s]+", str(cfg["GLOBALPING_TYPES"]).lower()) if t in ("ping", "tcp")] \
             or ["tcp"]
         locs, region_of = self.ch.locations()
@@ -2508,10 +2581,34 @@ echo down
 # management is unusable; the script reads the log afterwards over ssh.
 VM_AGENT_LOG = "/var/log/arvin-ip-watch.jsonl"
 VM_AGENT_SH = r"""#!/bin/sh
-# arvin-agent-badip VM agent: ping TARGETS from each public IPv4 of this server (except the
-# management IP) when it appears, then every EVERY seconds; one JSON line per test in LOG.
+# arvin-agent-badip VM agent.
+# 1) Source routing: every public IPv4 answers through its own interface and gateway. With
+#    several NICs, DHCP gives each one a default route of the same metric and the replies of all
+#    IPs leave through the first one, where ArvanCloud's anti-spoofing drops them: only one IP
+#    works. Each IP gets table 1000+ifindex (its subnet + its default) and "from IP lookup it".
+# 2) Ping TARGETS from each public IPv4 (except the management IP) when it appears, then every
+#    EVERY seconds; one JSON line per test in LOG.
 MIP="__MIP__"; LOG="__LOG__"; TARGETS="__TARGETS__"; EVERY=__EVERY__
+srcroute() {
+  have=""
+  for pair in $(ip -4 -o addr show scope global | awk '{print $2"|"$4}'); do
+    dev=${pair%%|*}; cidr=${pair#*|}; ip=${cidr%%/*}
+    gw=$(ip -4 route show default dev "$dev" | awk '{print $3; exit}')
+    [ -n "$gw" ] || continue
+    idx=$(cat /sys/class/net/"$dev"/ifindex 2>/dev/null) || continue
+    tbl=$((1000 + idx))
+    net=$(ip -4 route show dev "$dev" proto kernel scope link | awk '{print $1; exit}')
+    [ -n "$net" ] && ip route replace "$net" dev "$dev" src "$ip" table "$tbl" 2>/dev/null
+    ip route replace default via "$gw" dev "$dev" src "$ip" table "$tbl" 2>/dev/null
+    ip rule show | grep -q "from $ip lookup $tbl\b" || ip rule add from "$ip" lookup "$tbl" priority "$tbl"
+    have="$have $ip "
+  done
+  ip rule show | awk -F'[: \t]+' '$1>=1000 && $1<2000 && $2=="from" {print $1, $3}' | while read -r prio src; do
+    case "$have" in *" $src "*) ;; *) ip rule del priority "$prio" 2>/dev/null; ip route flush table "$prio" 2>/dev/null;; esac
+  done
+}
 while :; do
+  srcroute
   now=$(date +%s)
   for pair in $(ip -4 -o addr show scope global | awk '{print $2"|"$4}'); do
     dev=${pair%%|*}; ip=${pair#*|}; ip=${ip%%/*}
@@ -2536,7 +2633,7 @@ while :; do
 done
 """
 VM_AGENT_UNIT = """[Unit]
-Description=arvin-agent-badip: ping 1.1.1.1 and 8.8.8.8 from each new public IP
+Description=arvin-agent-badip: source routing for each public IP, and pings from each new one
 After=network-online.target
 
 [Service]
